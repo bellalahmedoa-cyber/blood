@@ -363,7 +363,11 @@ priv fn sg_ops_host_reach(root: blood.cfg.Cfg, body: blood.cfg.Cfg, env: blood.S
             _ => ()
         }
     }
-    found | sg_spliced_host_reach(body, env, slot_sigs, n, target_os_mask)?
+    let spliced = sg_spliced_host_reach(body, env, slot_sigs, n, target_os_mask)?
+    let foreign = if ((found | spliced) & blood.Cap.Ffi.bit()) == 0u32 {
+        sg_cfg_foreign_host_reach(root, body, env, slot_sigs, self_sig, group_sigs, n)?
+    } else { 0u32 }
+    found | spliced | foreign
 }
 
 priv fn sg_closure_host_reach_in(root: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, ci: blood.ClosureId, mut seen: Vec<u8>, mut memo: Vec<u32>, n: u32, target_os_mask: u8) -> u32 fails { blood.Unsupported } {

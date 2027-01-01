@@ -1739,7 +1739,10 @@ pub fn agg_init(env: Env, mut s: State, r: Request, d: std.meta.Def, args: Vec<s
         }
     }
     match (owner.sig.node, env.d.exprs[r.expr.id]) {
-        (blood.SigNode.Struct { fields: decl, ownership, .. }, std.meta.ExprNode.StructInit) | (blood.SigNode.Struct { fields: decl, ownership, .. }, std.meta.ExprNode.StructUpdate) => {
+        (blood.SigNode.Struct { fields: decl, ownership, foreign, .. }, std.meta.ExprNode.StructInit) | (blood.SigNode.Struct { fields: decl, ownership, foreign, .. }, std.meta.ExprNode.StructUpdate) => {
+            if foreign is .Some(spec) && spec.has_private_fields {
+                fail reject(at, blood.Code.PrivacyViolation, [blood.DiagArg.Word { text: "a foreign struct with private fields cannot be built or updated with a struct literal" }])
+            }
             if base is Option.Some && ownership.is_linear() {
                 fail reject(at, blood.Code.LinearCopy, [blood.DiagArg.Word { text: "a `linear struct` cannot be updated with `..base`: destructure it explicitly instead" }])
             }

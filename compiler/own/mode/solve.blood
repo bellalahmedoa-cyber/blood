@@ -555,7 +555,12 @@ priv fn mode_value_take_verdict(
     }
     let pi = blood.Ordinal.index(pid)
     let crosses_cell = pi < domains.place_crosses_cell.len() && domains.place_crosses_cell[pi]
-    if own_place_derefs(g, pid) || crosses_cell { return .Blocked }
+    let crosses_foreign = pi < domains.place_crosses_foreign.len() && domains.place_crosses_foreign[pi]
+    if own_place_derefs(g, pid) || crosses_cell || crosses_foreign { return .Blocked }
+    if kind is .CallerWantOwn && own_place_indexes(g, pid) {
+        let pti = blood.Ordinal.index(g.places.rows[pi].ty)
+        if pti < domains.type_own.len() && domains.type_own[pti].has_foreign_drop { return .Blocked }
+    }
     if domains.place_crosses_linear[pi] { return .LinearBlocked }
     .Allow
 }
@@ -748,7 +753,7 @@ priv fn mode_propagate_ops(g: blood.cfg.Cfg, domains: BodyDomains, oracle: Calle
                 // `Storage` root origin tracks a borrow inside it (`view T`, `mut T`, and `[T]`
                 // are not `linear`); `mode_owned_result` returns `Own` for every `linear` type,
                 // while borrowing intrinsics such as `BufGet` stay on the `Op.Intrinsic` arm.
-                let value = if !own.linear && mode_call_lends(g, domains, oracle, blood.Ordinal.of(oi)) {
+                let value = if !own.linear && !own.has_foreign_own && mode_call_lends(g, domains, oracle, blood.Ordinal.of(oi)) {
                     mode_lent_result(domains, g.temps.rows[ti])
                 } else { mode_owned_result(own) }
                 if mode_raise(mut state.temp_mode, ti, value) { changed = true }

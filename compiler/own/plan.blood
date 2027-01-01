@@ -91,7 +91,7 @@ priv fn plan_path_steps(path: OwnPath) -> Vec<blood.cfg.Step> fails { blood.Unsu
             blood.PathStep.UnionField { index } => blood.cfg.Step.UnionField { index }
             blood.PathStep.VariantField { variant, index } => blood.cfg.Step.VariantField { variant, index }
             blood.PathStep.Deref => blood.cfg.Step.Deref
-            blood.PathStep.Element => fail plan_invalid()
+            blood.PathStep.Element | blood.PathStep.Lifetime => fail plan_invalid()
         })
     }
     out
@@ -127,6 +127,9 @@ pub fn BodyDomains.materialize_plan_places(mut domains: BodyDomains, mut g: bloo
             }
             if place_i == domains.place_crosses_cell.len() {
                 domains.place_crosses_cell.push(domains.tree.paths[blood.Ordinal.index(leaf.path)].cell_ancestor)
+            }
+            if place_i == domains.place_crosses_foreign.len() {
+                domains.place_crosses_foreign.push(domains.tree.paths[blood.Ordinal.index(leaf.path)].foreign_ancestor)
             }
         }
     }
@@ -609,7 +612,7 @@ priv fn plan_mark_owning_prune_lenders(source: blood.cfg.Cfg, g_out: blood.cfg.C
         if state[loc] != 3u8 { continue }
         if loc >= domains.local_root_cap.len() || domains.local_root_cap[loc] != RootCap.Owned { continue }
         let ti = blood.Ordinal.index(source.locals.rows[loc].ty)
-        if ti >= domains.type_own.len() || domains.type_own[ti].linear || domains.type_own[ti].kind_refused is Option.Some || domains.type_own[ti].has_closure { continue }
+        if ti >= domains.type_own.len() || domains.type_own[ti].linear || domains.type_own[ti].has_foreign_drop || domains.type_own[ti].kind_refused is Option.Some || domains.type_own[ti].has_closure { continue }
         let sl = env.header.slots[loc]
         if !compiler.dropped_at_return(sl) || !compiler.owns_buf(env.module, sl.ty, mut memo) { continue }
         if !has_ip { in_place = mode_in_place_borrow_locals(source, domains, mode); has_ip = true }
