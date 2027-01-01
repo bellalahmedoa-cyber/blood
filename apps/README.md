@@ -8,6 +8,7 @@ Build any app from the repository root with `blood build <entry> -o <name>` (see
 | App | What it is |
 |---|---|
 | [`bawk2`](bawk2/) | POSIX awk interpreter with typed register bytecode and `pkg/regex` ERE matching |
+| [anything](banything/) | Record/diff/gate port harness for original-vs-Blood command parity (rust-anything core) |
 | [`bbat`](bbat/) | Syntax-highlighting `cat` clone with git change marks |
 | [`bbench`](bbench/) | CLI and systems benchmarking tool |
 | [`bcsv`](bcsv/) | RFC 4180 CSV/TSV counter, filter, selector, stats, and converter |

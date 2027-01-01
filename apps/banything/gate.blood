@@ -1,0 +1,507 @@
+namespace banything
+
+pub struct CheckResult {
+    pub name: str,
+    pub passed: bool,
+    pub detail: str,
+}
+
+pub struct HeldOutReport {
+    pub requested: u64,
+    pub seed: u64,
+    pub fresh: u64,
+    pub explored: u64,
+    pub perturbed: u64,
+    pub accepted: u64,
+    pub failed: u64,
+    pub ill_typed: u64,
+    pub boundary: u64,
+    pub nondeterministic: u64,
+    pub unanswered: u64,
+    pub asked_again: u64,
+    pub changed: u64,
+    pub ready: bool,
+    pub answer: str,
+    pub say: str,
+}
+
+pub struct GateReport {
+    pub unit: str,
+    pub passed: bool,
+    pub progress: str,
+    pub checks: Vec<CheckResult>,
+    pub mismatches: Vec<Mismatch>,
+    pub held_out: HeldOutReport,
+}
+
+priv fn check(name: str, passed: bool, detail: str) -> CheckResult {
+    CheckResult { name: name.clone(), passed: passed, detail: detail.clone() }
+}
+
+priv fn format_check_line(c: CheckResult) -> str {
+    let tag: str = if c.passed { "pass  ".clone() } else { "FAIL  ".clone() }
+    "${tag}${pad_end(c.name.clone(), 10)} ${c.detail}\n"
+}
+
+priv fn case_calls(cases: Vec<Case>) -> Vec<Call> {
+    let out: Vec<Call> = []
+    for c in cases { out.push(Call { fn_name: c.call.fn_name.clone(), args: c.call.args.clone(), line: c.call.line }) }
+    out
+}
+
+priv fn count_mismatches(cases: Vec<Case>, outcomes: Vec<Outcome>, messages: bool) -> Vec<Mismatch> {
+    let out: Vec<Mismatch> = []
+    let n: u64 = cases.len()
+    for i in 0..n {
+        let c: Case = cases[i].clone()
+        let got: Outcome = outcomes[i].clone()
+        match compare_answers(c.call.fn_name.clone(), c.call.line, c.answer.clone(), got, messages) {
+            .Some(m) => out.push(m),
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn progress_line(cases_len: u64, mismatches_len: u64) -> str {
+    "passing ${cases_len - mismatches_len}, known-failing 0, failing ${mismatches_len} of ${cases_len} cases"
+}
+
+priv fn load_cases_checked(dir: str, recording: Recording) -> (str, Vec<Case>) needs { std.sys.Fs } fails { Fault } {
+    let cases_text: str = read_text_file(path_join(dir, CASES_NAME))?
+    let cases: Vec<Case> = parse_cases_named(cases_text.clone(), CASES_NAME)?
+    let actual_hash: str = sha256_text(cases_text.clone())
+    if actual_hash != recording.cases_hash {
+        fail msg("cases.jsonl hash differs from recorded-from.json (re-record with banything record)")
+    }
+    if cases.len() != recording.cases {
+        fail msg("recorded-from.json says ${recording.cases} cases but cases.jsonl has ${cases.len()}")
+    }
+    (cases_text, cases)
+}
+
+priv fn check_recording(manifest: Manifest, recording: Recording, cases_text: str, cases: Vec<Case>) -> CheckResult {
+    if cases.len() == 0 { return check("recording".clone(), false, "the recording has no cases".clone()) }
+    if sha256_text(cases_text) != recording.cases_hash {
+        return check("recording".clone(), false, "cases.jsonl hash differs from recorded-from.json (re-record with banything record)".clone())
+    }
+    if recording.cases != cases.len() {
+        return check("recording".clone(), false, "recorded-from.json says ${recording.cases} cases but cases.jsonl has ${cases.len()}".clone())
+    }
+    if !same_strings(manifest.original.clone(), recording.original.clone()) {
+        return check("recording".clone(), false, "manifest original command differs from the recording".clone())
+    }
+    if manifest.messages != recording.messages {
+        return check("recording".clone(), false, "manifest messages setting differs from the recording".clone())
+    }
+    check("recording".clone(), true, "${cases.len()} recorded cases match recorded-from.json".clone())
+}
+
+priv fn find_hash(source_hashes: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in source_hashes { if pair.0.clone() == name { return Option.Some(pair.1.clone()) } }
+    Option.None
+}
+
+priv fn contains_name(names: Vec<str>, needle: str) -> bool {
+    for n in names { if n == needle { return true } }
+    false
+}
+
+priv fn check_contract(dir: str, manifest: Manifest, recording: Recording) -> CheckResult needs { std.sys.Fs } fails { Fault } {
+    for src in manifest.source_files.clone() {
+        let path: str = path_join(dir.clone(), src.clone())
+        if !file_exists(path.clone()) { return check("contract".clone(), false, "source file ${src} is missing".clone()) }
+        let text: str = read_text_file(path)?
+        let h: str = sha256_text(text)
+        match find_hash(recording.source_hashes.clone(), src.clone()) {
+            .None => return check("contract".clone(), false, "source file ${src} was not recorded".clone()),
+            .Some(expected) => { if expected != h { return check("contract".clone(), false, "source file ${src} changed since it was recorded".clone()) } },
+        }
+    }
+    for pair in recording.source_hashes.clone() {
+        if !contains_name(manifest.source_files.clone(), pair.0.clone()) {
+            return check("contract".clone(), false, "recorded source file ${pair.0} is not in the manifest".clone())
+        }
+    }
+    check("contract".clone(), true, "${manifest.source_files.len()} source files match their recording".clone())
+}
+
+// ---- RNG / held-out ----
+
+pub struct Rng { pub state: u64 }
+
+pub fn rng_new(seed: u64) -> Rng {
+    let s: u64 = if seed == 0 { 0x9E3779B97F4A7C15u64 } else { seed }
+    Rng { state: s }
+}
+
+pub fn rng_next(r: Rng) -> (Rng, u64) {
+    // xorshift64*
+    let x: u64 = r.state
+    let a: u64 = x ^ (x >> 12)
+    let b: u64 = a ^ (a << 25)
+    let c: u64 = b ^ (b >> 27)
+    let out: u64 = std.u64.wrapping_mul(c, 2685821657736338717u64)
+    (Rng { state: c }, out)
+}
+
+pub fn rng_below(move r: Rng, n: u64) -> (Rng, u64) {
+    if n == 0 { return (r, 0u64) }
+    let pair: (Rng, u64) = rng_next(r)
+    (pair.0, pair.1 % n)
+}
+
+priv fn sig_of_call(c: Call) -> str {
+    "${c.fn_name}|${compact_json(c.args.clone())}"
+}
+
+priv fn has_sig(sigs: Vec<str>, needle: str) -> bool {
+    for s in sigs { if s == needle { return true } }
+    false
+}
+
+priv fn value_pool_for(observed: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for v in observed.clone() {
+        let k: str = compact_json(v.clone())
+        if !has_sig(seen.clone(), k.clone()) { seen.push(k); out.push(v.clone()) }
+        match v {
+            std.json.Value.Str { .. } => {
+                let cands: Vec<std.json.Value> = [j_str("".clone()), j_str(" ".clone()), j_str("@".clone()), j_str("a@b".clone()), j_str("plain".clone()), j_str("0".clone())]
+                for cand in cands {
+                    let kk: str = compact_json(cand.clone())
+                    if !has_sig(seen.clone(), kk.clone()) { seen.push(kk.clone()); out.push(cand.clone()) }
+                }
+            },
+            std.json.Value.Number { .. } => {
+                let cands: Vec<std.json.Value> = [std.json.Value.from_i64(0), std.json.Value.from_i64(1), std.json.Value.from_i64(-1)]
+                for cand in cands {
+                    let kk: str = compact_json(cand.clone())
+                    if !has_sig(seen.clone(), kk.clone()) { seen.push(kk.clone()); out.push(cand.clone()) }
+                }
+            },
+            std.json.Value.Bool { .. } => {
+                let cands: Vec<std.json.Value> = [j_bool(true), j_bool(false)]
+                for cand in cands {
+                    let kk: str = compact_json(cand.clone())
+                    if !has_sig(seen.clone(), kk.clone()) { seen.push(kk.clone()); out.push(cand.clone()) }
+                }
+            },
+            std.json.Value.Null => {
+                let kk: str = "null".clone()
+                if !has_sig(seen.clone(), kk.clone()) { seen.push(kk); out.push(std.json.Value.Null) }
+            },
+            _ => (),
+        }
+    }
+    if out.len() == 0 { out.push(std.json.Value.Null); out.push(j_str("".clone())); out.push(j_bool(false)); out.push(std.json.Value.from_i64(0)) }
+    out
+}
+
+priv fn observed_for_fn_arg(cases: Vec<Case>, fn_name: str, arg_index: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for c in cases {
+        if c.call.fn_name == fn_name {
+            match c.call.args.clone() {
+                std.json.Value.List { items } => {
+                    if arg_index < items.len() { out.push(items.get(arg_index).clone()) }
+                },
+                _ => (),
+            }
+        }
+    }
+    out
+}
+
+pub struct HeldOutCalls {
+    pub fresh: Vec<Call>,
+    pub perturbed: Vec<Call>,
+}
+
+pub fn generate_held_out(cases: Vec<Case>, requested: u64, seed: u64) -> HeldOutCalls {
+    let recorded_sigs: Vec<str> = []
+    for c in cases.clone() { recorded_sigs.push(sig_of_call(Call { fn_name: c.call.fn_name.clone(), args: c.call.args.clone(), line: c.call.line })) }
+    let fresh: Vec<Call> = []
+    let perturbed: Vec<Call> = []
+    let used: Vec<str> = []
+    let r: Rng = rng_new(seed)
+    // perturbed: replace one arg with a boundary candidate
+    for c in cases.clone() {
+        match c.call.args.clone() {
+            std.json.Value.List { items } => {
+                let argc: u64 = items.len()
+                let ai: u64 = 0
+                while ai < argc {
+                    if perturbed.len() >= requested { break }
+                    let pool: Vec<std.json.Value> = value_pool_for(observed_for_fn_arg(cases.clone(), c.call.fn_name.clone(), ai))
+                    for cand in pool {
+                        if perturbed.len() >= requested { break }
+                        let orig: std.json.Value = items.get(ai).clone()
+                        if compact_json(orig.clone()) == compact_json(cand.clone()) { continue }
+                        let new_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        for j in 0..argc {
+                            if j == ai { new_items.push(cand.clone()) } else { new_items.push(items.get(j).clone()) }
+                        }
+                        let call: Call = Call { fn_name: c.call.fn_name.clone(), args: std.json.Value.List { items: new_items }, line: 0u64 }
+                        let sig: str = sig_of_call(call.clone())
+                        if !has_sig(recorded_sigs.clone(), sig.clone()) && !has_sig(used.clone(), sig.clone()) {
+                            used.push(sig)
+                            perturbed.push(call)
+                        }
+                    }
+                    ai = ai + 1
+                }
+            },
+            _ => (),
+        }
+        if perturbed.len() >= requested { break }
+    }
+    // fresh: random combos from observed pools
+    let attempts: u64 = 0
+    let max_attempts: u64 = requested * 30
+    while fresh.len() < requested && attempts < max_attempts && cases.len() > 0 {
+        attempts = attempts + 1
+        let pair: (Rng, u64) = rng_below(r, cases.len())
+        r = pair.0
+        let base: Case = cases[pair.1].clone()
+        match base.call.args.clone() {
+            std.json.Value.List { items } => {
+                let argc: u64 = items.len()
+                let new_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                let ai: u64 = 0
+                while ai < argc {
+                    let pool: Vec<std.json.Value> = value_pool_for(observed_for_fn_arg(cases.clone(), base.call.fn_name.clone(), ai))
+                    let p2: (Rng, u64) = rng_below(r, pool.len())
+                    r = p2.0
+                    new_items.push(pool[p2.1].clone())
+                    ai = ai + 1
+                }
+                let call: Call = Call { fn_name: base.call.fn_name.clone(), args: std.json.Value.List { items: new_items }, line: 0u64 }
+                let sig: str = sig_of_call(call.clone())
+                if !has_sig(recorded_sigs.clone(), sig.clone()) && !has_sig(used.clone(), sig.clone()) {
+                    used.push(sig)
+                    fresh.push(call)
+                }
+            },
+            _ => (),
+        }
+    }
+    HeldOutCalls { fresh: fresh, perturbed: perturbed }
+}
+priv fn held_out_json(h: HeldOutReport) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("requested", j_u64(h.requested))
+    o.push("seed", j_u64(h.seed))
+    o.push("fresh", j_u64(h.fresh))
+    o.push("explored", j_u64(h.explored))
+    o.push("perturbed", j_u64(h.perturbed))
+    o.push("accepted", j_u64(h.accepted))
+    o.push("failed", j_u64(h.failed))
+    o.push("ill_typed", j_u64(h.ill_typed))
+    o.push("boundary", j_u64(h.boundary))
+    o.push("nondeterministic", j_u64(h.nondeterministic))
+    o.push("unanswered", j_u64(h.unanswered))
+    o.push("asked_again", j_u64(h.asked_again))
+    o.push("changed", j_u64(h.changed))
+    o.push("ready", j_bool(h.ready))
+    o.push("answer", j_str(h.answer.clone()))
+    o.push("say", j_str(h.say.clone()))
+    o.finish()
+}
+
+pub fn gate_report_json(report: GateReport) -> std.json.Value {
+    let checks: Vec<std.json.Value> = []
+    for c in report.checks.clone() {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("name", j_str(c.name.clone()))
+        o.push("passed", j_bool(c.passed))
+        o.push("detail", j_str(c.detail.clone()))
+        checks.push(o.finish())
+    }
+    let ms: Vec<std.json.Value> = []
+    for m in report.mismatches.clone() { ms.push(mismatch_json(m.clone())) }
+    let answer: str = if report.passed { "ready".clone() } else { "not_ready".clone() }
+    let say: str = if report.passed {
+        "Gate passed: recorded cases match and held-out inputs agree.".clone()
+    } else {
+        "Not ready: ${report.checks.len()} checks run; at least one failed.".clone()
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("schema", j_str(GATE_SCHEMA))
+    o.push("unit", j_str(report.unit.clone()))
+    o.push("passed", j_bool(report.passed))
+    o.push("comparison", j_str("exact".clone()))
+    o.push("progress", j_str(report.progress.clone()))
+    o.push("checks", j_list(checks))
+    o.push("mismatches", j_list(ms))
+    o.push("held_out", held_out_json(report.held_out.clone()))
+    o.push("answer", j_str(answer))
+    o.push("say", j_str(say))
+    o.finish()
+}
+
+pub fn gate_text(report: GateReport) -> str {
+    let out: str = "comparison: exact\n"
+    out.push("progress: ${report.progress}\n")
+    for c in report.checks.clone() {
+        out.push(format_check_line(c.clone()))
+    }
+    if report.passed {
+        out.push("Gate passed.\n")
+    } else {
+        out.push("Gate failed.\n")
+        out.push("Not ready.\n")
+        for c in report.checks.clone() {
+            if !c.passed {
+                out.push("- ${c.name}: ${c.detail}\n")
+            }
+        }
+        out.push("say: ${report.held_out.say}\n")
+    }
+    out
+}
+
+priv fn held_out_fail(requested: u64, seed: u64, say: str) -> HeldOutReport {
+    HeldOutReport { requested: requested, seed: seed, fresh: 0, explored: 0, perturbed: 0, accepted: 0, failed: 0, ill_typed: 0, boundary: 0, nondeterministic: 0, unanswered: 0, asked_again: 0, changed: 0, ready: false, answer: "not_ready".clone(), say: say.clone() }
+}
+
+pub fn gate_command(dir: str, json_flag: bool) -> CmdOut needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Fault } {
+    let manifest: Manifest = load_manifest(dir.clone())?
+    let recording: Recording = load_recording(dir.clone())?
+    let loaded: (str, Vec<Case>) = load_cases_checked(dir.clone(), recording.clone())?
+    let cases_text: str = loaded.0.clone()
+    let cases: Vec<Case> = loaded.1.clone()
+
+    let checks: Vec<CheckResult> = []
+    let mismatches: Vec<Mismatch> = []
+
+    let rec_check: CheckResult = check_recording(manifest.clone(), recording.clone(), cases_text.clone(), cases.clone())
+    checks.push(rec_check.clone())
+
+    let contract_check: CheckResult = check_contract(dir.clone(), manifest.clone(), recording.clone())?
+    checks.push(contract_check.clone())
+
+    // behavior
+    let calls: Vec<Call> = case_calls(cases.clone())
+    let port_outcomes: Vec<Outcome> = run_subject(dir.clone(), manifest.port.clone(), calls.clone(), "port".clone(), DEFAULT_TIMEOUT_MS)?
+    let behavior_mismatches: Vec<Mismatch> = count_mismatches(cases.clone(), port_outcomes.clone(), manifest.messages)
+    let progress: str = progress_line(cases.len(), behavior_mismatches.len())
+    let behavior_ok: bool = behavior_mismatches.len() == 0
+    checks.push(check("behavior".clone(), behavior_ok, progress.clone()))
+    for m in behavior_mismatches.clone() { mismatches.push(m.clone()) }
+
+    // canary
+    let canary_bad: u64 = 0
+    let n: u64 = cases.len()
+    for i in 0..n {
+        let c: Case = cases[i].clone()
+        let flipped: Outcome = canary_flip_answer(c.answer.clone())
+        let got: Outcome = port_outcomes[i].clone()
+        match compare_answers(c.call.fn_name.clone(), c.call.line, flipped, got, manifest.messages) {
+            .Some(_) => (),
+            .None => canary_bad = canary_bad + 1,
+        }
+    }
+    let canary_ok: bool = canary_bad == 0 && cases.len() > 0
+    let canary_detail: str = if cases.len() == 0 { "no recorded cases to test the comparison with".clone() } else { "${cases.len() - canary_bad}/${cases.len()} altered answers reported different".clone() }
+    checks.push(check("canary".clone(), canary_ok, canary_detail))
+
+    // original reproduces recording
+    let orig_outcomes: Vec<Outcome> = run_subject(dir.clone(), manifest.original.clone(), calls.clone(), "original".clone(), DEFAULT_TIMEOUT_MS)?
+    let orig_mismatches: Vec<Mismatch> = count_mismatches(cases.clone(), orig_outcomes.clone(), manifest.messages)
+    let orig_ok: bool = orig_mismatches.len() == 0
+    let asked_again: u64 = cases.len() - orig_mismatches.len()
+    checks.push(check("original".clone(), orig_ok, "${asked_again}/${cases.len()} recorded cases reproduced by original".clone()))
+
+    // held-out
+    let ho: HeldOutCalls = generate_held_out(cases.clone(), manifest.held_out.requested, manifest.held_out.seed)
+    let generated: Vec<Call> = []
+    for c in ho.fresh.clone() { generated.push(c.clone()) }
+    for c in ho.perturbed.clone() { generated.push(c.clone()) }
+    let fresh_n: u64 = ho.fresh.len()
+    let pert_n: u64 = ho.perturbed.len()
+    let explored: u64 = fresh_n + pert_n
+    let held: HeldOutReport = if generated.len() == 0 {
+        HeldOutReport { requested: manifest.held_out.requested, seed: manifest.held_out.seed, fresh: 0, explored: 0, perturbed: 0, accepted: 0, failed: 0, ill_typed: 0, boundary: pert_n, nondeterministic: 0, unanswered: 0, asked_again: asked_again, changed: 0, ready: true, answer: "ready".clone(), say: "held-out: ready (asked 0 inputs: 0 fresh, 0 boundary; 0 accepted, 0 failed, 0 ill-typed)".clone() }
+    } else {
+        let orig1_res: Result<Vec<Outcome>, Fault> = try { Result.Ok(run_subject(dir.clone(), manifest.original.clone(), generated.clone(), "original".clone(), DEFAULT_TIMEOUT_MS)?) } catch { Fault.Msg { text } => Result.Err(Fault.Msg { text: text }) }
+        match orig1_res {
+            Result.Err(e) => {
+                let em: str = match e { Fault.Msg { text } => text }
+                held_out_fail(manifest.held_out.requested, manifest.held_out.seed, "held-out: not ready: original failed: ${em}".clone())
+            },
+            Result.Ok(orig1) => {
+                let orig2_res: Result<Vec<Outcome>, Fault> = try { Result.Ok(run_subject(dir.clone(), manifest.original.clone(), generated.clone(), "original".clone(), DEFAULT_TIMEOUT_MS)?) } catch { Fault.Msg { text } => Result.Err(Fault.Msg { text: text }) }
+                match orig2_res {
+                    Result.Err(e2) => {
+                        let em2: str = match e2 { Fault.Msg { text } => text }
+                        held_out_fail(manifest.held_out.requested, manifest.held_out.seed, "held-out: not ready: original failed: ${em2}".clone())
+                    },
+                    Result.Ok(orig2) => {
+                        let port_res: Result<Vec<Outcome>, Fault> = try { Result.Ok(run_subject(dir.clone(), manifest.port.clone(), generated.clone(), "port".clone(), DEFAULT_TIMEOUT_MS)?) } catch { Fault.Msg { text } => Result.Err(Fault.Msg { text: text }) }
+                        match port_res {
+                            Result.Err(e3) => {
+                                let em3: str = match e3 { Fault.Msg { text } => text }
+                                let mut_report: HeldOutReport = held_out_fail(manifest.held_out.requested, manifest.held_out.seed, "held-out: not ready: port failed: ${em3}".clone())
+                                HeldOutReport { requested: mut_report.requested, seed: mut_report.seed, fresh: fresh_n, explored: explored, perturbed: pert_n, accepted: 0, failed: 0, ill_typed: 0, boundary: pert_n, nondeterministic: 0, unanswered: explored, asked_again: asked_again, changed: 0, ready: false, answer: "not_ready".clone(), say: mut_report.say }
+                            },
+                            Result.Ok(port_ho) => {
+                                let accepted: u64 = 0
+                                let failed: u64 = 0
+                                let ill_typed: u64 = 0
+                                let nondeterministic: u64 = 0
+                                let changed: u64 = 0
+                                let gi: u64 = 0
+                                let gn: u64 = generated.len()
+                                while gi < gn {
+                                    let gcall: Call = generated[gi].clone()
+                                    let o1: Outcome = orig1[gi].clone()
+                                    let o2: Outcome = orig2[gi].clone()
+                                    let op: Outcome = port_ho[gi].clone()
+                                    let nd: bool = match compare_answers(gcall.fn_name.clone(), gi + 1, o1.clone(), o2.clone(), manifest.messages) { .Some(_) => true, .None => false }
+                                    if nd {
+                                        nondeterministic = nondeterministic + 1
+                                        changed = changed + 1
+                                    } else {
+                                        let is_ill: bool = match o1.clone() { Outcome.Err { class, .. } => class == "TypeError", Outcome.Ok { .. } => false }
+                                        if is_ill {
+                                            ill_typed = ill_typed + 1
+                                        } else {
+                                            accepted = accepted + 1
+                                            match compare_answers(gcall.fn_name.clone(), gi + 1, o1.clone(), op.clone(), manifest.messages) {
+                                                .Some(mm) => { failed = failed + 1; mismatches.push(mm) },
+                                                .None => (),
+                                            }
+                                        }
+                                    }
+                                    gi = gi + 1
+                                }
+                                let ready_ho: bool = failed == 0 && nondeterministic == 0
+                                let answer_ho: str = if ready_ho { "ready".clone() } else { "not_ready".clone() }
+                                let say_ho: str = if ready_ho {
+                                    "held-out: ready (asked ${explored} inputs: ${fresh_n} fresh, ${pert_n} boundary; ${accepted} accepted, 0 failed, ${ill_typed} ill-typed)".clone()
+                                } else {
+                                    "held-out: not ready: ${failed} failed, ${nondeterministic} nondeterministic, 0 unanswered of ${explored} asked".clone()
+                                }
+                                HeldOutReport { requested: manifest.held_out.requested, seed: manifest.held_out.seed, fresh: fresh_n, explored: explored, perturbed: pert_n, accepted: accepted, failed: failed, ill_typed: ill_typed, boundary: pert_n, nondeterministic: nondeterministic, unanswered: 0, asked_again: asked_again, changed: changed, ready: ready_ho, answer: answer_ho, say: say_ho }
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    let ho_check_detail: str = "asked ${held.explored} held-out inputs (${held.fresh} fresh, ${held.perturbed} boundary); accepted ${held.accepted}, failed ${held.failed}, ill-typed ${held.ill_typed}, nondeterministic ${held.nondeterministic}".clone()
+    checks.push(check("held-out".clone(), held.ready && held.failed == 0 && held.unanswered == 0, ho_check_detail))
+
+    let passed: bool = rec_check.passed && contract_check.passed && behavior_ok && canary_ok && orig_ok && held.ready && held.failed == 0 && held.unanswered == 0
+    let report: GateReport = GateReport { unit: manifest.unit.clone(), passed: passed, progress: progress, checks: checks, mismatches: mismatches, held_out: held }
+    let json: std.json.Value = gate_report_json(report.clone())
+    ensure_dir(path_join(dir.clone(), STATE_DIR))?
+    write_text_file(path_join(dir.clone(), path_join(STATE_DIR, LAST_GATE_NAME)), pretty_json(json.clone()))?
+    let text: str = if json_flag { pretty_json(json) } else { gate_text(report) }
+    let code: u8 = if passed { 0u8 } else { 1u8 }
+    cmd_out(code, text)
+}

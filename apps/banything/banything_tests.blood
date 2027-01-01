@@ -1,0 +1,82 @@
+namespace banything
+
+test "json helpers" {
+    let v: std.json.Value = std.json.Value.parse("{\"a\":[1,true,\"x\"],\"b\":{\"k\":2}}")?
+    assert member_str(v.clone(), "nope") is .None
+    assert member_bool(v.clone(), "b") is .None
+    let a: std.json.Value = member(v.clone(), "a") ?? std.json.Value.Null
+    assert a.len() == 3
+    assert compact_json(j_str("hi".clone())) == "\"hi\""
+    assert short_hash("abc").len == 8
+}
+
+test "parse inputs and cases" {
+    let inputs: Vec<Call> = parse_inputs("{\"fn\":\"hasAt\",\"args\":[\"a@b\"]}\n{\"fn\":\"hasAt\",\"args\":[\"plain\"]}\n".clone(), "inputs.jsonl".clone())?
+    assert inputs.len() == 2
+    assert inputs[0].fn_name == "hasAt"
+    assert inputs[0].line == 1
+    let cases: Vec<Case> = parse_cases("{\"fn\":\"hasAt\",\"args\":[\"a@b\"],\"ok\":true,\"post\":true,\"from\":{\"source\":\"inputs\",\"line\":1,\"file\":\"inputs.jsonl\"}}\n".clone())?
+    assert cases.len() == 1
+    match cases[0].answer.clone() {
+        Outcome.Ok { value } => assert value.as_bool() == Option.Some(true),
+        Outcome.Err { .. } => assert false,
+    }
+}
+
+test "compare and canary" {
+    let ok_true: Outcome = Outcome.Ok { value: j_bool(true) }
+    let ok_false: Outcome = Outcome.Ok { value: j_bool(false) }
+    let m: Option<Mismatch> = compare_answers("hasAt".clone(), 1, ok_true.clone(), ok_false.clone(), false)
+    assert m is .Some(_)
+    match m {
+        .Some(mm) => {
+            assert mm.kind == "value"
+            assert mm.path == "$"
+            assert mismatch_group(mm.clone()).len == 8
+        },
+        .None => assert false,
+    }
+    let flipped: Outcome = canary_flip_answer(ok_true.clone())
+    let m2: Option<Mismatch> = compare_answers("hasAt".clone(), 1, flipped, ok_true, false)
+    assert m2 is .Some(_)
+}
+
+test "analyze helpers" {
+    assert count_lines("".clone()) == 0
+    assert count_lines("a\nb\n".clone()) == 2
+    assert count_lines("a\nb".clone()) == 2
+    assert count_loops("for (x in y) { while(true) {} }".clone()) == 2
+    assert status_for(10, 1, false) == "ready"
+    assert status_for(500, 0, false) == "caution"
+    assert status_for(5000, 1, false) == "blocked"
+    assert status_for(10, 1, true) == "keep"
+    assert priority_for(100, 2, 1) == 66
+    assert bridge_for("ts".clone()) == "wasm-bindgen"
+    assert bridge_for("py".clone()) == "pyo3"
+}
+
+test "record report helpers" {
+    let c1: Case = Case { call: Call { fn_name: "hasAt".clone(), args: std.json.Value.parse("[\"a@b\"]")?, line: 1 }, answer: Outcome.Ok { value: j_bool(true) }, source: "inputs".clone(), file: "inputs.jsonl".clone() }
+    let c2: Case = Case { call: Call { fn_name: "hasAt".clone(), args: std.json.Value.parse("[\"plain\"]")?, line: 2 }, answer: Outcome.Ok { value: j_bool(false) }, source: "inputs".clone(), file: "inputs.jsonl".clone() }
+    let cases: Vec<Case> = [c1, c2]
+    let counts: Vec<FnCount> = count_by_fn(cases.clone())
+    assert counts.len() == 1
+    assert counts[0].fn_name == "hasAt"
+    assert counts[0].ok == 2
+    let text: str = record_text("proj".clone(), cases)
+    assert text.contains("Recorded 2 cases (0 threw)")
+    assert text.contains("hasAt: 2 cases (2 ok, 0 threw)")
+}
+
+test "gate rng and held out" {
+    let r: Rng = rng_new(1416466)
+    let p1: (Rng, u64) = rng_next(r)
+    let p2: (Rng, u64) = rng_next(p1.0)
+    assert p1.1 != p2.1
+    let c1: Case = Case { call: Call { fn_name: "hasAt".clone(), args: std.json.Value.parse("[\"a@b\"]")?, line: 1 }, answer: Outcome.Ok { value: j_bool(true) }, source: "inputs".clone(), file: "inputs.jsonl".clone() }
+    let c2: Case = Case { call: Call { fn_name: "hasAt".clone(), args: std.json.Value.parse("[\"plain\"]")?, line: 2 }, answer: Outcome.Ok { value: j_bool(false) }, source: "inputs".clone(), file: "inputs.jsonl".clone() }
+    let ho: HeldOutCalls = generate_held_out([c1, c2], 5, 1416466)
+    assert ho.fresh.len() <= 5
+    // perturbed may be bounded by available distinct candidates
+    assert ho.fresh.len() + ho.perturbed.len() > 0
+}

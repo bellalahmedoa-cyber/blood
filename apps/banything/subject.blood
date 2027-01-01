@@ -1,0 +1,128 @@
+namespace banything
+
+/// Builds one JSONL call line: {"fn":"...","args":[...]}
+pub fn call_json(c: Call) -> str {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("fn", j_str(c.fn_name))
+    o.push("args", c.args.clone())
+    let s: str = std.json.encode(o.finish())
+    s.push("\n")
+    s
+}
+
+/// Builds the full JSONL stdin payload for `calls`.
+pub fn build_stdin(calls: Vec<Call>) -> str {
+    let out: str = ""
+    for c in calls {
+        out.push(call_json(c.clone()))
+    }
+    out
+}
+
+priv fn outcome_error(message: str, class: str) -> Outcome {
+    Outcome.Err { message: message.clone(), class: class.clone() }
+}
+
+/// Parses one subject reply line into an `Outcome`.
+pub fn parse_reply_line(line: str, label: str, index: u64) -> Outcome fails { Fault } {
+    let trimmed: str = line.trim().clone()
+    if trimmed.len == 0 {
+        fail msg("$label: reply ${index + 1} was empty")
+    }
+    let v: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail msg("$label: reply ${index + 1} was not valid JSON: ${clip(trimmed, 80)}"),
+    }
+    if !v.is_object() {
+        fail msg("$label: reply ${index + 1} must be a JSON object")
+    }
+    try {
+        parse_answer(v)?
+    } catch {
+        Fault.Msg { text } => fail msg("$label: reply ${index + 1}: $text"),
+    }
+}
+
+priv fn command_for(argv: Vec<str>, dir: str, timeout_ms: u64) -> std.sys.Command fails { Fault } {
+    if argv.len() == 0 {
+        fail msg("command is empty")
+    }
+    let cmd: std.sys.Command = std.sys.command(argv[0])
+    let n: u64 = argv.len()
+    for i in 1..n {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, timeout_ms * 1000000u64)
+    cmd
+}
+
+priv fn io_msg(kind: std.sys.IoKind, where: str) -> Fault {
+    msg("$where: ${kind.message()}")
+}
+
+/// Runs `argv` in `dir`, sends each call as a JSONL line on stdin, and returns one reply per call.
+///
+/// The subject must write one JSON object per line to stdout in order:
+/// `{"ok": <value>}` or `{"error": "<message>", "error_type": "<class>"}`.
+pub fn run_subject(dir: str, argv: Vec<str>, calls: Vec<Call>, label: str, timeout_ms: u64) -> Vec<Outcome> needs { std.sys.Process } fails { Fault } {
+    let cmd: std.sys.Command = command_for(argv, dir, timeout_ms)?
+    let child: std.sys.PipeChild = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_msg(kind, "$label: could not start process"),
+    }
+    let payload: str = build_stdin(calls)
+    let bytes: [u8] = payload
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.PipeChild.write_all(mut child, bytes)?
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path } => Option.Some(std.sys.io(kind, path)),
+    }
+    match write_err {
+        .Some(e) => {
+            std.sys.PipeChild.abort(move child)
+            fail msg("$label: could not write input: ${e.kind.message()}")
+        },
+        .None => (),
+    }
+    let out: std.sys.Output = try {
+        std.sys.PipeChild.close(move child)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_msg(kind, "$label: could not read process output"),
+    }
+    if out.timed_out {
+        fail msg("$label: timed out after ${timeout_ms}ms")
+    }
+    let ok_exit: bool = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        std.sys.Exit.Signal { .. } => false,
+        std.sys.Exit.Unknown => false,
+    }
+    if !ok_exit {
+        let err: str = out.stderr.trim().clone()
+        let detail: str = if err.len > 0 { ": ${clip(err, 200)}" } else { "" }
+        let status: str = match out.status {
+            std.sys.Exit.Code { code } => "exit code ${code.to_u64()}",
+            std.sys.Exit.Signal { number } => "signal ${number.to_u64()}",
+            std.sys.Exit.Unknown => "unknown exit status",
+        }
+        fail msg("$label: process failed with $status$detail")
+    }
+    let lines: Vec<str> = split_lines(out.stdout)
+    let replies: Vec<str> = []
+    for line in lines {
+        if line.trim().len > 0 { replies.push(line.clone()) }
+    }
+    if replies.len() != calls.len() {
+        fail msg("$label: expected ${calls.len()} reply line(s) but got ${replies.len()}")
+    }
+    let outcomes: Vec<Outcome> = []
+    let n: u64 = replies.len()
+    for i in 0..n {
+        outcomes.push(parse_reply_line(replies[i], label, i)?)
+    }
+    outcomes
+}

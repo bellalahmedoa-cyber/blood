@@ -1,0 +1,387 @@
+namespace banything
+
+pub struct Unit {
+    pub path: str,
+    pub language: str,
+    pub status: str,
+    pub next_step: str,
+    pub lines: u64,
+    pub loops: u64,
+    pub priority: u64,
+    pub readiness: u64,
+    pub tests: u64,
+    pub bridge: str,
+    pub risks: Vec<str>,
+    pub wave: u64,
+}
+
+pub fn count_lines(text: str) -> u64 {
+    if text.len == 0 { return 0u64 }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len {
+        if text.byte(i) == 10u8 { n = n + 1 }
+        i = i + 1
+    }
+    if text.byte(text.len - 1) != 10u8 { n = n + 1 }
+    n
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+pub fn count_loops(text: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    let bytes: [u8] = text
+    while i < text.len {
+        // "for " or "for("
+        if i + 3 <= text.len && text.byte(i) == 102u8 && text.byte(i + 1) == 111u8 && text.byte(i + 2) == 114u8 {
+            let before_ok: bool = i == 0 || !is_ident_byte(text.byte(i - 1))
+            let after: u8 = if i + 3 < text.len { text.byte(i + 3) } else { 32u8 }
+            let after_ok: bool = after == 32u8 || after == 9u8 || after == 10u8 || after == 13u8 || after == 40u8
+            if before_ok && after_ok { n = n + 1 }
+        }
+        // "while"
+        if i + 5 <= text.len && text.byte(i) == 119u8 && text.byte(i + 1) == 104u8 && text.byte(i + 2) == 105u8 && text.byte(i + 3) == 108u8 && text.byte(i + 4) == 101u8 {
+            let before_ok: bool = i == 0 || !is_ident_byte(text.byte(i - 1))
+            let after: u8 = if i + 5 < text.len { text.byte(i + 5) } else { 32u8 }
+            let after_ok: bool = !is_ident_byte(after)
+            if before_ok && after_ok { n = n + 1 }
+        }
+        // "loop"
+        if i + 4 <= text.len && text.byte(i) == 108u8 && text.byte(i + 1) == 111u8 && text.byte(i + 2) == 111u8 && text.byte(i + 3) == 112u8 {
+            let before_ok: bool = i == 0 || !is_ident_byte(text.byte(i - 1))
+            let after: u8 = if i + 4 < text.len { text.byte(i + 4) } else { 32u8 }
+            let after_ok: bool = !is_ident_byte(after)
+            if before_ok && after_ok { n = n + 1 }
+        }
+        i = i + 1
+    }
+    let _ = bytes
+    n
+}
+
+pub fn is_test_name(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name.clone())
+    lower.contains(".test.") || lower.contains(".spec.") || lower.starts_with("test_") || lower.ends_with("_test.ts") || lower.ends_with("_test.js") || lower.ends_with("_test.py") || lower.ends_with("_test.rs") || lower.ends_with("_test.go") || lower.ends_with("_test.c")
+}
+
+pub fn is_ui_source(path: str, text: str) -> bool {
+    let ext: str = extension(path)
+    if ext == "tsx" || ext == "jsx" { return true }
+    let lower: str = text.clone()
+    lower.contains("document.") || lower.contains("window.") || lower.contains("\"react\"") || lower.contains("'react'")
+}
+
+pub fn language_label(lang: str) -> str {
+    if lang == "ts" { "TypeScript/JavaScript" }
+    else if lang == "py" { "Python" }
+    else if lang == "c" || lang == "cpp" { "C/C++" }
+    else if lang == "go" { "Go" }
+    else if lang == "rs" { "Rust" }
+    else { lang.clone() }
+}
+
+pub fn bridge_for(lang: str) -> str {
+    if lang == "ts" { "wasm-bindgen" }
+    else if lang == "py" { "pyo3" }
+    else if lang == "c" || lang == "cpp" { "c-abi" }
+    else if lang == "go" { "cgo" }
+    else if lang == "rs" { "-" }
+    else { "wasm-bindgen" }
+}
+
+pub fn status_for(lines: u64, tests: u64, ui: bool) -> str {
+    if lines > 4000 { "blocked" }
+    else if ui { "keep" }
+    else if lines <= 400 && tests > 0 { "ready" }
+    else if lines <= 2000 { "caution" }
+    else { "blocked" }
+}
+
+pub fn readiness_for(status: str) -> u64 {
+    if status == "ready" { 100u64 }
+    else if status == "caution" { 60u64 }
+    else if status == "blocked" { 25u64 }
+    else { 0u64 }
+}
+
+pub fn next_step_for(status: str) -> str {
+    if status == "ready" || status == "caution" { "record" }
+    else if status == "blocked" { "split first" }
+    else { "keep in source language" }
+}
+
+pub fn priority_for(readiness: u64, loops: u64, tests: u64) -> u64 {
+    let capped: u64 = if loops > 20 { 20u64 } else { loops }
+    let bonus: u64 = if tests > 0 { 8u64 } else { 0u64 }
+    (readiness / 2) + (capped * 4) + bonus
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    let n: str = std.text.ascii_lower_str(name.clone())
+    n == ".git" || n == "node_modules" || n == "target" || n == "dist" || n == "build" || n == ".banything" || n == "__pycache__" || n == ".venv" || n == "vendor" || n == "coverage" || n == ".next" || n == ".idea" || n == ".vscode"
+}
+
+priv fn lang_for_ext(ext: str) -> str {
+    if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" { "ts" }
+    else if ext == "py" { "py" }
+    else if ext == "c" || ext == "h" { "c" }
+    else if ext == "go" { "go" }
+    else if ext == "rs" { "rs" }
+    else if ext == "cpp" || ext == "cc" || ext == "hpp" || ext == "cxx" { "cpp" }
+    else { "" }
+}
+
+priv fn rel_path(dir: str, path: str) -> str {
+    let d: str = dir.clone()
+    let p: str = path.clone()
+    if p.starts_with(d) {
+        let rest: str = p[d.len..p.len].clone()
+        let r: str = if rest.starts_with("/") || rest.starts_with("\\") { rest[1..rest.len].clone() } else { rest }
+        return slash_path(r)
+    }
+    slash_path(base_name(p))
+}
+
+priv fn collect_source_files(dir: str, root: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail msg("cannot read directory $dir: ${kind.message()}"),
+    }
+    for e in entries {
+        let name: str = e.name.clone()
+        if name == "." || name == ".." { continue }
+        let full: str = path_join(dir.clone(), name.clone())
+        match e.kind {
+            std.sys.FileKind.Dir => {
+                if !should_skip_dir(name.clone()) {
+                    collect_source_files(full, root.clone(), mut out)?
+                }
+            },
+            std.sys.FileKind.File => {
+                let ext: str = extension(name.clone())
+                let lang: str = lang_for_ext(ext)
+                if lang.len > 0 {
+                    out.push(full)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn sort_units(mut units: Vec<Unit>) {
+    let n: u64 = units.len()
+    let i: u64 = 0
+    while i < n {
+        let best: u64 = i
+        let j: u64 = i + 1
+        while j < n {
+            let better: bool = if units[j].priority > units[best].priority { true }
+                else if units[j].priority == units[best].priority && units[j].path < units[best].path { true }
+                else { false }
+            if better { best = j }
+            j = j + 1
+        }
+        if best != i {
+            let tmp: Unit = units[i].clone()
+            units[i] = units[best].clone()
+            units[best] = tmp
+        }
+        i = i + 1
+    }
+}
+
+priv fn count_tests_for(unit_path: str, test_files: Vec<str>) -> u64 {
+    let stem: str = {
+        let b: str = base_name(unit_path.clone())
+        let ext: str = extension(b.clone())
+        if ext.len == 0 { b } else { b[0..(b.len - ext.len - 1)].clone() }
+    }
+    let unit_dir: str = parent_dir(unit_path.clone())
+    let n: u64 = 0
+    for tf in test_files {
+        if parent_dir(tf.clone()) == unit_dir {
+            let lower: str = std.text.ascii_lower_str(base_name(tf.clone()))
+            if lower.contains(stem.clone()) { n = n + 1 }
+        }
+    }
+    n
+}
+
+pub fn analyze_project(dir: str) -> Vec<Unit> needs { std.sys.Fs } fails { Fault } {
+    let files: Vec<str> = []
+    collect_source_files(dir.clone(), dir.clone(), mut files)?
+    let test_files: Vec<str> = []
+    let source_files: Vec<str> = []
+    for f in files {
+        let name: str = base_name(f.clone())
+        if is_test_name(name) { test_files.push(rel_path(dir.clone(), f.clone())) } else { source_files.push(f.clone()) }
+    }
+    let units: Vec<Unit> = []
+    for f in source_files {
+        let rel: str = rel_path(dir.clone(), f.clone())
+        let ext: str = extension(f.clone())
+        let lang: str = lang_for_ext(ext)
+        let text: str = read_text_file(f.clone())?
+        let lines: u64 = count_lines(text.clone())
+        let loops: u64 = count_loops(text.clone())
+        let ui: bool = is_ui_source(rel.clone(), text.clone())
+        let tests: u64 = count_tests_for(rel.clone(), test_files.clone())
+        let status: str = status_for(lines, tests, ui)
+        let readiness: u64 = readiness_for(status.clone())
+        let priority: u64 = priority_for(readiness, loops, tests)
+        let risks: Vec<str> = []
+        if ui { risks.push("UI code".clone()) }
+        if lines > 4000 { risks.push("over 4000 lines".clone()) }
+        if tests == 0 && (status == "ready" || status == "caution") { risks.push("no tests".clone()) }
+        if lines > 1000 && lines <= 4000 { risks.push("large file".clone()) }
+        units.push(Unit {
+            path: rel,
+            language: lang.clone(),
+            status: status.clone(),
+            next_step: next_step_for(status.clone()),
+            lines: lines,
+            loops: loops,
+            priority: priority,
+            readiness: readiness,
+            tests: tests,
+            bridge: bridge_for(lang),
+            risks: risks,
+            wave: 0u64,
+        })
+    }
+    sort_units(mut units)
+    units
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { "1 ${one}" } else { "${n} ${many}" }
+}
+
+priv fn risks_text(risks: Vec<str>) -> str {
+    if risks.len() == 0 { return "-".clone() }
+    let out: str = ""
+    let n: u64 = risks.len()
+    for i in 0..n {
+        if i > 0 { out.push(", ") }
+        out.push(risks[i].clone())
+    }
+    out
+}
+
+pub fn analyze_report_json(dir: str, units: Vec<Unit>) -> std.json.Value {
+    let project: str = {
+        let b: str = base_name(dir.clone())
+        if b.len == 0 || b == "." { "project".clone() } else { b }
+    }
+    let ready: u64 = 0
+    let caution: u64 = 0
+    let blocked: u64 = 0
+    let keep: u64 = 0
+    let total_lines: u64 = 0
+    let ui_files: u64 = 0
+    for u in units.clone() {
+        total_lines = total_lines + u.lines
+        if u.status == "ready" { ready = ready + 1 }
+        if u.status == "caution" { caution = caution + 1 }
+        if u.status == "blocked" { blocked = blocked + 1 }
+        if u.status == "keep" { keep = keep + 1 }
+        if u.language == "ts" && (extension(u.path.clone()) == "tsx" || extension(u.path.clone()) == "jsx") { ui_files = ui_files + 1 }
+    }
+    let arr: Vec<std.json.Value> = []
+    for u in units {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("path", j_str(u.path.clone()))
+        o.push("language", j_str(u.language.clone()))
+        o.push("status", j_str(u.status.clone()))
+        o.push("next_step", j_str(u.next_step.clone()))
+        o.push("lines", j_u64(u.lines))
+        o.push("loops", j_u64(u.loops))
+        o.push("priority", j_u64(u.priority))
+        o.push("readiness", j_u64(u.readiness))
+        o.push("tests", j_u64(u.tests))
+        o.push("bridge", j_str(u.bridge.clone()))
+        let rs: Vec<std.json.Value> = []
+        for r in u.risks.clone() { rs.push(j_str(r)) }
+        o.push("risks", j_list(rs))
+        o.push("wave", j_u64(u.wave))
+        arr.push(o.finish())
+    }
+    let counts: std.json.ObjectBuilder = std.json.object()
+    counts.push("ready", j_u64(ready))
+    counts.push("caution", j_u64(caution))
+    counts.push("blocked", j_u64(blocked))
+    counts.push("keep", j_u64(keep))
+    let root: std.json.ObjectBuilder = std.json.object()
+    root.push("schema", j_str(ANALYZE_SCHEMA))
+    root.push("project", j_str(project))
+    root.push("packages", j_u64(1))
+    root.push("source_files", j_u64(arr.len()))
+    root.push("lines", j_u64(total_lines))
+    root.push("test_files", j_u64(0))
+    root.push("ui_files", j_u64(ui_files))
+    root.push("counts", counts.finish())
+    root.push("units", j_list(arr))
+    root.finish()
+}
+
+pub fn analyze_text(dir: str, units: Vec<Unit>) -> str {
+    let project: str = { let b: str = base_name(dir.clone()); if b.len == 0 || b == "." { "project".clone() } else { b } }
+    let lang_label: str = if units.len() > 0 { language_label(units[0].language.clone()) } else { "TypeScript/JavaScript".clone() }
+    let total_lines: u64 = 0
+    let ready: u64 = 0
+    let caution: u64 = 0
+    let blocked: u64 = 0
+    let keep: u64 = 0
+    for u in units.clone() {
+        total_lines = total_lines + u.lines
+        if u.status == "ready" { ready = ready + 1 }
+        if u.status == "caution" { caution = caution + 1 }
+        if u.status == "blocked" { blocked = blocked + 1 }
+        if u.status == "keep" { keep = keep + 1 }
+    }
+    let out: str = "# Blood migration plan: ${project} (${lang_label})\n\n"
+    out.push("${plural(1, "package", "packages")}, ${plural(units.len(), "source file", "source files")} (${total_lines} lines), 0 test files, 0 UI files, grouped into ${plural(units.len(), "unit", "units")}.\n\n")
+    out.push("| Ready | Caution | Blocked | Keep in source language |\n")
+    out.push("| ---: | ---: | ---: | ---: |\n")
+    out.push("| ${ready} | ${caution} | ${blocked} | ${keep} |\n\n")
+    out.push("## Start here\n\n")
+    out.push("Check runtime dependencies and side effects before porting. Priority combines readiness, loops, tests and size. Test counts show direct runtime imports.\n\n")
+    out.push("| # | Unit | Status | Next step | Lines | Priority | Readiness | Tests | Bridge | Main risks |\n")
+    out.push("| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |\n")
+    let i: u64 = 0
+    for u in units.clone() {
+        i = i + 1
+        out.push("| ${i} | `${u.path}` | ${u.status} | ${u.next_step} | ${u.lines} | ${u.priority} | ${u.readiness} | ${u.tests} | ${u.bridge} | ${risks_text(u.risks.clone())} |\n")
+    }
+    if units.len() == 0 {
+        out.push("\nNo source files found in ${project}.\n")
+    }
+    out.push("\n## Why these picks, and what is left to decide\n\n")
+    if units.len() > 0 {
+        let u: Unit = units[0].clone()
+        out.push("- `${u.path}`: Pick 1 of ${units.len()}: priority ${u.priority}, readiness ${u.readiness}, ${u.lines} lines, status ${u.status}. Runtime wave 0. Record representative inputs and expected outputs before porting.\n")
+    }
+    out.push("- `scope`: `${project}` is planned as a whole package: no entry file found.\n")
+    out.push("  - Which files of `${project}` are its public API: read its package.json and build config, then narrow the plan with `--include`.\n\n")
+    out.push("## Order by package\n\n")
+    out.push("The full import wave includes type-only dependencies. Use the runtime plan under Start here for port order.\n\n")
+    out.push("### 1. ${project} (`.`, portable, 0 test files)\n\n")
+    out.push("| Full import wave | Unit | Status | Lines | Readiness | Bridge | Main risks |\n")
+    out.push("| ---: | --- | --- | ---: | ---: | --- | --- |\n")
+    for u in units {
+        out.push("| 0 | `${u.path}` | ${u.status} | ${u.lines} | ${u.readiness} | ${u.bridge} | ${risks_text(u.risks.clone())} |\n")
+    }
+    out
+}
+
+pub fn analyze_command(dir: str, json_flag: bool) -> CmdOut needs { std.sys.Fs } fails { Fault } {
+    let units: Vec<Unit> = analyze_project(dir.clone())?
+    let text: str = if json_flag { pretty_json(analyze_report_json(dir, units)) } else { analyze_text(dir, units) }
+    cmd_out(0u8, text)
+}

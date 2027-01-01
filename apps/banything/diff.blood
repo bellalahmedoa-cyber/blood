@@ -1,0 +1,120 @@
+namespace banything
+
+pub fn diff_report_json(manifest: Manifest, cases: Vec<Case>, mismatches: Vec<Mismatch>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("schema", j_str(DIFF_SCHEMA))
+    o.push("unit", j_str(manifest.unit.clone()))
+    o.push("total", j_u64(cases.len()))
+    o.push("passed", j_u64(cases.len() - mismatches.len()))
+    o.push("failed", j_u64(mismatches.len()))
+    let ms: Vec<std.json.Value> = []
+    for m in mismatches { ms.push(mismatch_json(m.clone())) }
+    o.push("mismatches", j_list(ms))
+    o.finish()
+}
+
+priv fn call_label(c: Call) -> str {
+    let args: str = ""
+    match c.args.clone() {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            for i in 0..n {
+                if i > 0 { args.push(",") }
+                args.push(compact_json(items.get(i).clone()))
+            }
+        },
+        other => args.push(compact_json(other)),
+    }
+    "${c.fn_name}(${args})"
+}
+
+priv fn mismatch_channel(m: Mismatch) -> str {
+    if m.kind == "unexpected-error" || m.kind == "missing-error" || m.kind == "class" || m.kind == "message" { "throw" } else { "return" }
+}
+
+pub fn diff_text(cases: Vec<Case>, mismatches: Vec<Mismatch>) -> str {
+    let out: str = "comparison: exact\n"
+    out.push("${cases.len() - mismatches.len()}/${cases.len()} cases match\n")
+    let n: u64 = mismatches.len()
+    for mi in 0..n {
+        let m: Mismatch = mismatches[mi].clone()
+        // find case for source label
+        let source_file: str = "cases.jsonl".clone()
+        let source_line: u64 = m.line
+        let call_s: str = "${m.fn_name}(...)"
+        let expected_summary: str = compact_json(m.expected.clone())
+        let actual_summary: str = compact_json(m.actual.clone())
+        for c in cases.clone() {
+            if c.call.line == m.line && c.call.fn_name == m.fn_name {
+                source_file = c.file.clone()
+                source_line = c.call.line
+                call_s = call_label(c.call.clone())
+                let exp_ans: std.json.Value = answer_json(c.answer.clone())
+                expected_summary = compact_json(exp_ans)
+                // actual is in mismatch context: reconstruct roughly
+                if m.kind == "unexpected-error" || m.kind == "missing-error" || m.kind == "class" || m.kind == "message" {
+                    // actual context already is error/value object in mismatch
+                    if m.kind == "unexpected-error" { actual_summary = compact_json(m.actual.clone()) }
+                    else if m.kind == "missing-error" { actual_summary = compact_json(m.actual.clone()) }
+                    else { actual_summary = compact_json(m.actual.clone()) }
+                }
+            }
+        }
+        // for value mismatches show answer wrapper using expected/actual as values
+        let exp_line: str = if m.channel == "throw" || m.kind == "missing-error" || m.kind == "unexpected-error" || m.kind == "class" || m.kind == "message" {
+            "expected ${compact_json(m.expected.clone())}, got ${compact_json(m.actual.clone())}"
+        } else {
+            // answer wrapper
+            let eo: std.json.ObjectBuilder = std.json.object()
+            eo.push("ok", m.expected.clone())
+            let ao: std.json.ObjectBuilder = std.json.object()
+            // actual may be an error; but this branch is return
+            ao.push("ok", m.actual.clone())
+            "expected ${compact_json(eo.finish())}, got ${compact_json(ao.finish())}"
+        }
+        // prefer case-derived summary when available
+        let line_summary: str = if expected_summary.len > 0 && (m.kind == "unexpected-error" || m.kind == "missing-error" || m.kind == "class" || m.kind == "message") {
+            "expected ${expected_summary}, got ${compact_json(m.actual.clone())}"
+        } else { exp_line }
+        let _ = line_summary
+        out.push("- ${call_s}: ${exp_line}\n")
+        let at_kind: str = m.kind.clone()
+        let at_chan: str = m.channel.clone()
+        out.push("  at ${at_chan} ${m.path} (${at_kind}): expected ${compact_json(m.expected.clone())}, got ${compact_json(m.actual.clone())}\n")
+        out.push("  from inputs (${source_file}:${source_line})\n")
+    }
+    out
+}
+
+pub fn diff_command(dir: str, json_flag: bool) -> CmdOut needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let manifest: Manifest = load_manifest(dir)?
+    let recording: Recording = load_recording(dir)?
+    let cases_text_raw: str = read_text_file(path_join(dir, CASES_NAME))?
+    let cases: Vec<Case> = parse_cases_named(cases_text_raw.clone(), CASES_NAME)?
+    let actual_hash: str = sha256_text(cases_text_raw)
+    if actual_hash != recording.cases_hash {
+        fail msg("cases.jsonl hash differs from recorded-from.json (re-record with banything record)")
+    }
+    if cases.len() != recording.cases {
+        fail msg("recorded-from.json says ${recording.cases} cases but cases.jsonl has ${cases.len()}")
+    }
+    let calls: Vec<Call> = []
+    for c in cases.clone() { calls.push(Call { fn_name: c.call.fn_name.clone(), args: c.call.args.clone(), line: c.call.line }) }
+    let outcomes: Vec<Outcome> = run_subject(dir, manifest.port.clone(), calls, "port".clone(), DEFAULT_TIMEOUT_MS)?
+    let mismatches: Vec<Mismatch> = []
+    let n: u64 = cases.len()
+    for i in 0..n {
+        let c: Case = cases[i].clone()
+        let got: Outcome = outcomes[i].clone()
+        match compare_answers(c.call.fn_name.clone(), c.call.line, c.answer.clone(), got, manifest.messages) {
+            .Some(m) => mismatches.push(m),
+            .None => (),
+        }
+    }
+    let report: std.json.Value = diff_report_json(manifest.clone(), cases.clone(), mismatches.clone())
+    ensure_dir(path_join(dir, STATE_DIR))?
+    write_text_file(path_join(dir, path_join(STATE_DIR, LAST_DIFF_NAME)), pretty_json(report.clone()))?
+    let text: str = if json_flag { pretty_json(report) } else { diff_text(cases, mismatches.clone()) }
+    let code: u8 = if mismatches.len() == 0 { 0u8 } else { 1u8 }
+    cmd_out(code, text)
+}

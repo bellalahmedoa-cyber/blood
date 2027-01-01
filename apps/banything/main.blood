@@ -1,0 +1,110 @@
+namespace banything
+
+priv fn usage() -> str {
+    "banything ${VERSION}\n\nUsage:\n  banything analyze [--json] [DIR]\n  banything record --inputs FILE [--json] [DIR]\n  banything diff [--json] [DIR]\n  banything gate [--json] [DIR]\n  banything cases [--json] [DIR]\n\nCommands:\n  analyze  Scan a project and print a migration plan\n  record   Run the original command over JSONL inputs and record cases\n  diff     Replay recorded cases against the port command\n  gate     Run recording/contract/behavior/canary/original/held-out checks\n  cases    Summarize the recorded case corpus\n"
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+priv fn flag_value(args: Vec<str>, name: str) -> Option<str> {
+    let n: u64 = args.len()
+    let i: u64 = 0
+    while i < n {
+        if args[i] == name {
+            if i + 1 < n { return Option.Some(args[i + 1].clone()) }
+            return Option.None
+        }
+        let prefix: str = "${name}="
+        if args[i].starts_with(prefix.clone()) {
+            let s: str = args[i].clone()
+            return Option.Some(s[prefix.len..s.len].clone())
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+priv fn positional(args: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = args.len()
+    let i: u64 = start
+    while i < n {
+        let a: str = args[i].clone()
+        if a == "--json" || a == "--help" || a == "-h" { i = i + 1; continue }
+        if a == "--inputs" || a == "--count" { i = i + 2; continue }
+        if a.starts_with("--inputs=") || a.starts_with("--count=") { i = i + 1; continue }
+        if a.starts_with("-") { out.push(a); i = i + 1; continue }
+        out.push(a)
+        i = i + 1
+    }
+    out
+}
+
+priv fn resolve_inputs(dir: str, inputs: str) -> str needs { std.sys.Fs } {
+    if is_abs_path(inputs.clone()) { return inputs.clone() }
+    let in_dir: str = path_join(dir.clone(), inputs.clone())
+    if file_exists(in_dir.clone()) { return in_dir }
+    inputs.clone()
+}
+
+priv fn run(args: Vec<str>) -> CmdOut needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Fault } {
+    if args.len() == 0 { return cmd_out(2u8, usage()) }
+    let cmd: str = args[0].clone()
+    let json_flag: bool = has_flag(args.clone(), "--json".clone())
+    if cmd == "help" || cmd == "--help" || cmd == "-h" { return cmd_out(0u8, usage()) }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" { return cmd_out(0u8, "banything ${VERSION}\n") }
+    let pos: Vec<str> = positional(args.clone(), 1)
+    let dir: str = if pos.len() > 0 { pos[0].clone() } else { ".".clone() }
+    if cmd == "analyze" { return analyze_command(dir, json_flag)? }
+    if cmd == "record" {
+        let count_s: Option<str> = flag_value(args.clone(), "--count".clone())
+        match count_s {
+            .Some(v) => { if v != "0" { fail msg("--count is not supported; provide --inputs FILE") } },
+            .None => (),
+        }
+        let inputs_opt: Option<str> = flag_value(args.clone(), "--inputs".clone())
+        match inputs_opt {
+            .None => fail msg("record requires --inputs FILE"),
+            .Some(inputs) => {
+                let resolved: str = resolve_inputs(dir.clone(), inputs.clone())
+                return record_command(dir, resolved, json_flag)?
+            },
+        }
+    }
+    if cmd == "diff" { return diff_command(dir, json_flag)? }
+    if cmd == "gate" { return gate_command(dir, json_flag)? }
+    if cmd == "cases" { return cases_command(dir, json_flag)? }
+    fail msg("unknown command: ${cmd}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let raw: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        let args: Vec<str> = []
+        let i: u64 = 0
+        let n: u64 = raw.len()
+        while i < n {
+            let view: str = try { std.bytes.to_str(raw[i].view_of())? } catch { std.Malformed { .. } => "".clone() }
+            args.push(view.clone())
+            i = i + 1
+        }
+        let res: Result<CmdOut, Fault> = try { Result.Ok(run(args)?) } catch { Fault.Msg { text } => Result.Err(Fault.Msg { text: text }) }
+        match res {
+            Result.Ok(out) => {
+                if out.text.len > 0 {
+                    let bytes: [u8] = out.text
+                    let _ = try { std.sys.Stdio.write_out(bytes)? } catch { std.sys.IoError { .. } => () }
+                }
+                out.code
+            },
+            Result.Err(e) => {
+                let text: str = match e { Fault.Msg { text } => text }
+                std.sys.Stdio.eprintln("banything: ${text}")
+                2u8
+            },
+        }
+    }
+}

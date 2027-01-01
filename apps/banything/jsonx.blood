@@ -1,0 +1,300 @@
+/// JSON construction, access, digests, path and text helpers shared by `banything`.
+namespace banything
+
+// ---- JSON values ----
+
+pub fn j_str(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn j_bool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+
+pub fn j_u64(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+pub fn j_i64(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+pub fn j_null() -> std.json.Value { std.json.Value.Null }
+
+pub fn j_list(xs: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for x in xs { items.push(x.clone()) }
+    std.json.Value.List { items: items }
+}
+
+pub fn j_str_list(xs: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for x in xs { items.push(j_str(x)) }
+    std.json.Value.List { items: items }
+}
+
+pub fn j_opt_str(x: Option<str>) -> std.json.Value {
+    match x {
+        .Some(s) => j_str(s),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// The member `key` of object `v`, cloned; `.None` when `v` is not an object or lacks `key`.
+pub fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => Option.Some(x.to_owned()),
+        .None => Option.None,
+    }
+}
+
+pub fn member_str(v: std.json.Value, key: str) -> Option<str> {
+    match member(v, key) {
+        .Some(x) => x.as_str(),
+        .None => Option.None,
+    }
+}
+
+pub fn member_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match member(v, key) {
+        .Some(x) => x.as_bool(),
+        .None => Option.None,
+    }
+}
+
+pub fn member_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match member(v, key) {
+        .Some(x) => x.as_u64(),
+        .None => Option.None,
+    }
+}
+
+pub fn member_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match member(v, key) {
+        .Some(x) => x.as_i64(),
+        .None => Option.None,
+    }
+}
+
+pub fn value_items(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        std.json.Value.List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items.get(i).clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+pub fn member_list(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    match member(v, key) {
+        .Some(x) => match x {
+            std.json.Value.List { .. } => Option.Some(value_items(x)),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn member_strs(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    match member_list(v, key) {
+        .Some(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                match x {
+                    std.json.Value.Str { value } => out.push(value.clone()),
+                    _ => return Option.None,
+                }
+            }
+            Option.Some(out)
+        },
+        .None => Option.None,
+    }
+}
+
+/// The RFC 8259 kind name of `v`: `null`, `boolean`, `number`, `string`, `array` or `object`.
+pub fn value_type(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Null => "null",
+        std.json.Value.Bool { .. } => "boolean",
+        std.json.Value.Number { .. } => "number",
+        std.json.Value.Str { .. } => "string",
+        std.json.Value.List { .. } => "array",
+        std.json.Value.Object { .. } => "object",
+    }
+}
+
+/// Strict JSON equality, as rust-anything's exact comparison defines it: object member order
+/// and a number's exact text both count.
+pub fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    a == b
+}
+
+/// Compact RFC 8259 JSON text of `v`.
+pub fn compact_json(v: std.json.Value) -> str { std.json.encode(v) }
+
+// ---- Digests ----
+
+/// Lowercase hex SHA-256 of `data`.
+pub fn sha256_hex(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+pub fn sha256_text(s: str) -> str { sha256_hex(s) }
+
+/// The first 8 hex digits of SHA-256(`s`), the stable group id shape rust-anything uses.
+pub fn short_hash(s: str) -> str {
+    let full: str = sha256_text(s)
+    full[0..8].clone()
+}
+
+// ---- Text ----
+
+pub fn pad_end(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    while out.len < width { out.push(" ") }
+    out
+}
+
+pub fn pad_start(s: str, width: u64) -> str {
+    let out: str = ""
+    let fill: u64 = if s.len < width { width - s.len } else { 0u64 }
+    for _i in 0..fill { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// Lines of `s`: split on `\n`, strip a trailing `\r` from each line, and drop the empty
+/// element after a final newline.
+pub fn split_lines(s: str) -> Vec<str> {
+    let parts: Vec<str> = std.text.split(s, "\n")
+    let out: Vec<str> = []
+    let n: u64 = parts.len()
+    for i in 0..n {
+        let line: str = parts[i]
+        if !(i + 1 == n && line.len == 0) {
+            let l: str = if line.ends_with("\r") { line[0..line.len - 1].clone() } else { line.clone() }
+            out.push(l)
+        }
+    }
+    out
+}
+
+/// `s` with its first `limit` bytes and an ellipsis when it is longer.
+pub fn clip(s: str, limit: u64) -> str {
+    if s.len <= limit { return s.clone() }
+    let at: u64 = limit
+    while at > 0 && (s.byte(at) & 0xc0u8) == 0x80u8 { at = at - 1 }
+    let out: str = s[0..at].clone()
+    out.push("...")
+    out
+}
+
+// ---- Paths ----
+
+pub fn is_abs_path(p: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), p) }
+
+pub fn path_join(base: str, child: str) -> str {
+    if child.len == 0 { return base.clone() }
+    if is_abs_path(child) { return child.clone() }
+    if base.len == 0 || base == "." { return child.clone() }
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn base_name(p: str) -> str {
+    let n: u64 = p.len
+    let i: u64 = n
+    while i > 0 {
+        i = i - 1
+        let b: u8 = p.byte(i)
+        if b == '/' || b == '\\' { return p[i + 1..n].clone() }
+    }
+    p.clone()
+}
+
+pub fn parent_dir(p: str) -> str {
+    let n: u64 = p.len
+    let i: u64 = n
+    while i > 0 {
+        i = i - 1
+        let b: u8 = p.byte(i)
+        if b == '/' || b == '\\' {
+            if i == 0 { return p[0..1].clone() }
+            return p[0..i].clone()
+        }
+    }
+    ".".clone()
+}
+
+/// Lowercase extension after the last `.` of the file name, or `""`.
+pub fn extension(p: str) -> str {
+    let b: str = base_name(p)
+    let n: u64 = b.len
+    let i: u64 = n
+    while i > 0 {
+        i = i - 1
+        if b.byte(i) == '.' {
+            return std.text.ascii_lower_str(b[i + 1..n].clone())
+        }
+    }
+    "".clone()
+}
+
+/// `p` with `\` replaced by `/`.
+pub fn slash_path(p: str) -> str {
+    std.text.replace_ascii_byte(p, '\\', '/')
+}
+
+// ---- Files ----
+
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Msg { text: "cannot read $path: ${kind.message()}" },
+        std.Malformed { .. } => fail Fault.Msg { text: "cannot read $path: text is not valid UTF-8" },
+    }
+}
+
+pub fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Msg { text: "cannot write $path: ${kind.message()}" },
+    }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _st: std.sys.Stat = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Creates `path` and any missing parents; an existing directory is fine.
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { Fault } {
+    if path.len == 0 || path == "." || path == "/" || path == "\\" { return }
+    let p: str = if path.ends_with("/") || path.ends_with("\\") { path[0..path.len - 1].clone() } else { path.clone() }
+    let n: u64 = p.len
+    let i: u64 = 0
+    while i <= n {
+        let at_end: bool = i == n
+        let sep: bool = !at_end && (p.byte(i) == '/' || p.byte(i) == '\\')
+        if at_end || sep {
+            if i > 0 {
+                let prefix: str = p[0..i].clone()
+                let skip: bool = prefix == "/" || prefix == "\\" || prefix.ends_with(":")
+                if !skip {
+                    let exists: bool = try {
+                        let _st: std.sys.Stat = std.sys.Fs.stat(prefix)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !exists {
+                        try {
+                            std.sys.Fs.create_dir(prefix)?
+                        } catch {
+                            std.sys.IoError { kind, .. } => fail Fault.Msg { text: "cannot create directory $prefix: ${kind.message()}" },
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}

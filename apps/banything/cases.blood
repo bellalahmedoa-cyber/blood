@@ -1,0 +1,65 @@
+namespace banything
+
+pub fn cases_report_json(recording: Recording, actual_hash: str, hash_ok: bool, cases: Vec<Case>) -> std.json.Value {
+    let counts: Vec<FnCount> = count_by_fn(cases.clone())
+    let ok_count: u64 = 0
+    let threw_count: u64 = 0
+    for c in cases {
+        match c.answer {
+            Outcome.Ok { .. } => ok_count = ok_count + 1,
+            Outcome.Err { .. } => threw_count = threw_count + 1,
+        }
+    }
+    let funs: Vec<std.json.Value> = []
+    for fc in counts {
+        let fo: std.json.ObjectBuilder = std.json.object()
+        fo.push("fn", j_str(fc.fn_name.clone()))
+        fo.push("cases", j_u64(fc.cases))
+        fo.push("ok", j_u64(fc.ok))
+        fo.push("threw", j_u64(fc.threw))
+        funs.push(fo.finish())
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("schema", j_str(CASES_SCHEMA))
+    o.push("unit", j_str(recording.unit.clone()))
+    o.push("cases", j_u64(ok_count + threw_count))
+    o.push("ok", j_u64(ok_count))
+    o.push("threw", j_u64(threw_count))
+    o.push("cases_hash", j_str(recording.cases_hash.clone()))
+    o.push("actual_hash", j_str(actual_hash.clone()))
+    o.push("hash_ok", j_bool(hash_ok))
+    o.push("functions", j_list(funs))
+    o.finish()
+}
+
+pub fn cases_text(dir: str, recording: Recording, cases: Vec<Case>, actual_hash: str, hash_ok: bool) -> str {
+    let total: u64 = cases.len()
+    let out: str = "cases: ${total} recorded in ${path_join(dir, CASES_NAME)}\n"
+    out.push("comparison: exact\n")
+    out.push("cases_hash: ${recording.cases_hash}\n")
+    let counts: Vec<FnCount> = count_by_fn(cases)
+    for fc in counts {
+        out.push("  ${fc.fn_name}: ${fc.cases} cases (${fc.ok} ok, ${fc.threw} threw)\n")
+    }
+    if !hash_ok {
+        out.push("cases.jsonl does not match recorded-from.json (hash ${actual_hash}, recorded ${recording.cases_hash})\n")
+    }
+    out
+}
+
+pub fn cases_command(dir: str, json_flag: bool) -> CmdOut needs { std.sys.Fs } fails { Fault } {
+    let manifest: Manifest = load_manifest(dir)?
+    let _ = manifest
+    let recording: Recording = load_recording(dir)?
+    let cases_text_raw: str = read_text_file(path_join(dir, CASES_NAME))?
+    let cases: Vec<Case> = parse_cases_named(cases_text_raw.clone(), CASES_NAME)?
+    let actual_hash: str = sha256_text(cases_text_raw)
+    let hash_ok: bool = actual_hash == recording.cases_hash && cases.len() == recording.cases
+    let text: str = if json_flag {
+        pretty_json(cases_report_json(recording.clone(), actual_hash.clone(), hash_ok, cases.clone()))
+    } else {
+        cases_text(dir, recording.clone(), cases.clone(), actual_hash.clone(), hash_ok)
+    }
+    let code: u8 = if hash_ok { 0u8 } else { 1u8 }
+    cmd_out(code, text)
+}

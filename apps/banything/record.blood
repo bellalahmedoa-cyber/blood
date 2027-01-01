@@ -1,0 +1,146 @@
+namespace banything
+
+pub struct FnCount {
+    pub fn_name: str,
+    pub cases: u64,
+    pub ok: u64,
+    pub threw: u64,
+}
+
+pub fn count_by_fn(cases: Vec<Case>) -> Vec<FnCount> {
+    let out: Vec<FnCount> = []
+    for c in cases {
+        let name: str = c.call.fn_name.clone()
+        let found: bool = false
+        let n: u64 = out.len()
+        for i in 0..n {
+            if out[i].fn_name == name {
+                out[i].cases = out[i].cases + 1
+                match c.answer {
+                    Outcome.Ok { .. } => out[i].ok = out[i].ok + 1,
+                    Outcome.Err { .. } => out[i].threw = out[i].threw + 1,
+                }
+                found = true
+            }
+        }
+        if !found {
+            let okc: u64 = match c.answer { Outcome.Ok { .. } => 1u64, Outcome.Err { .. } => 0u64 }
+            let thc: u64 = match c.answer { Outcome.Ok { .. } => 0u64, Outcome.Err { .. } => 1u64 }
+            out.push(FnCount { fn_name: name, cases: 1u64, ok: okc, threw: thc })
+        }
+    }
+    out
+}
+
+pub fn recorded_from_json(manifest: Manifest, inputs_path: str, cases_len: u64, cases_hash: str, source_hashes: Vec<(str, str)>, recorded_at: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("schema", j_str(RECORDING_SCHEMA))
+    o.push("unit", j_str(manifest.unit.clone()))
+    o.push("inputs", j_str(inputs_path.clone()))
+    o.push("cases", j_u64(cases_len))
+    o.push("cases_hash", j_str(cases_hash.clone()))
+    let sh: std.json.ObjectBuilder = std.json.object()
+    for pair in source_hashes {
+        let k: str = pair.0.clone()
+        let v: str = pair.1.clone()
+        sh.push(k, j_str(v))
+    }
+    o.push("source_hashes", sh.finish())
+    o.push("original", j_str_list(manifest.original.clone()))
+    o.push("port", j_str_list(manifest.port.clone()))
+    o.push("messages", j_bool(manifest.messages))
+    let loosened: std.json.ObjectBuilder = std.json.object()
+    loosened.push("messages", j_bool(manifest.messages))
+    o.push("loosened", loosened.finish())
+    o.push("producer", j_str("${TOOL} ${VERSION}"))
+    o.push("recorded_at", j_str(recorded_at.clone()))
+    o.finish()
+}
+
+pub fn record_report_json(manifest: Manifest, inputs_path: str, cases: Vec<Case>, cases_hash: str, cases_path: str, recording_path: str) -> std.json.Value {
+    let counts: Vec<FnCount> = count_by_fn(cases.clone())
+    let ok_count: u64 = 0
+    let threw_count: u64 = 0
+    for c in cases {
+        match c.answer {
+            Outcome.Ok { .. } => ok_count = ok_count + 1,
+            Outcome.Err { .. } => threw_count = threw_count + 1,
+        }
+    }
+    let funs: Vec<std.json.Value> = []
+    for fc in counts {
+        let fo: std.json.ObjectBuilder = std.json.object()
+        fo.push("fn", j_str(fc.fn_name.clone()))
+        fo.push("cases", j_u64(fc.cases))
+        fo.push("ok", j_u64(fc.ok))
+        fo.push("threw", j_u64(fc.threw))
+        funs.push(fo.finish())
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("schema", j_str(RECORD_SCHEMA))
+    o.push("unit", j_str(manifest.unit.clone()))
+    o.push("inputs", j_str(inputs_path.clone()))
+    o.push("cases", j_u64(ok_count + threw_count))
+    o.push("ok", j_u64(ok_count))
+    o.push("threw", j_u64(threw_count))
+    o.push("cases_path", j_str(cases_path.clone()))
+    o.push("recording_path", j_str(recording_path.clone()))
+    o.push("cases_hash", j_str(cases_hash.clone()))
+    o.push("functions", j_list(funs))
+    o.finish()
+}
+
+pub fn record_text(dir: str, cases: Vec<Case>) -> str {
+    let total: u64 = cases.len()
+    let threw: u64 = 0
+    for c in cases.clone() {
+        match c.answer { Outcome.Err { .. } => threw = threw + 1, Outcome.Ok { .. } => () }
+    }
+    let out: str = "Recorded ${total} cases (${threw} threw) in ${path_join(dir, CASES_NAME)}\n"
+    let counts: Vec<FnCount> = count_by_fn(cases)
+    for fc in counts {
+        out.push("  ${fc.fn_name}: ${fc.cases} cases (${fc.ok} ok, ${fc.threw} threw)\n")
+    }
+    out
+}
+
+pub fn record_command(dir: str, inputs_path: str, json_flag: bool) -> CmdOut needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Fault } {
+    let manifest: Manifest = load_manifest(dir)?
+    let inputs_text: str = read_text_file(inputs_path)?
+    let calls: Vec<Call> = parse_inputs(inputs_text, base_name(inputs_path))?
+    if calls.len() == 0 {
+        fail msg("no inputs found in $inputs_path")
+    }
+    let outcomes: Vec<Outcome> = run_subject(dir, manifest.original.clone(), calls.clone(), "original".clone(), DEFAULT_TIMEOUT_MS)?
+    let cases: Vec<Case> = []
+    let n: u64 = calls.len()
+    for i in 0..n {
+        let call: Call = calls[i].clone()
+        let answer: Outcome = outcomes[i].clone()
+        cases.push(Case { call: Call { fn_name: call.fn_name.clone(), args: call.args.clone(), line: call.line }, answer: answer, source: "inputs".clone(), file: base_name(inputs_path) })
+    }
+    let cases_text: str = ""
+    for c in cases.clone() {
+        cases_text.push(std.json.encode(case_line_json(c.clone())))
+        cases_text.push("\n")
+    }
+    let cases_path: str = path_join(dir, CASES_NAME)
+    write_text_file(cases_path.clone(), cases_text.clone())?
+    let cases_hash: str = sha256_text(cases_text.clone())
+    let source_hashes: Vec<(str, str)> = []
+    for src in manifest.source_files.clone() {
+        let src_text: str = read_text_file(path_join(dir, src.clone()))?
+        source_hashes.push((src.clone(), sha256_text(src_text)))
+    }
+    let dt: std.time.DateTime = std.time.utc(std.time.Timestamp { ns: std.time.wall_ns() })
+    let recorded_at: str = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%SZ")
+    let rec_json: std.json.Value = recorded_from_json(manifest.clone(), inputs_path.clone(), cases.len(), cases_hash.clone(), source_hashes, recorded_at)
+    let recording_path: str = path_join(dir, RECORDED_FROM_NAME)
+    write_text_file(recording_path.clone(), pretty_json(rec_json))?
+    let text: str = if json_flag {
+        pretty_json(record_report_json(manifest, inputs_path, cases, cases_hash, cases_path, recording_path))
+    } else {
+        record_text(dir, cases)
+    }
+    cmd_out(0u8, text)
+}

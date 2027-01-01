@@ -1,0 +1,654 @@
+/// Project manifest, recorded cases, comparison and recording metadata for `banything`.
+namespace banything
+
+pub const VERSION: str = "0.1.0"
+pub const TOOL: str = "banything"
+
+pub const MANIFEST_NAME: str = "banything.json"
+pub const MANIFEST_SCHEMA: str = "banything/project@1"
+pub const CASES_NAME: str = "cases.jsonl"
+pub const RECORDED_FROM_NAME: str = "recorded-from.json"
+pub const RECORDING_SCHEMA: str = "banything/recording@1"
+pub const STATE_DIR: str = ".banything"
+pub const LAST_DIFF_NAME: str = "last-diff.json"
+pub const LAST_GATE_NAME: str = "last-gate.json"
+
+pub const DIFF_SCHEMA: str = "banything/diff@1"
+pub const GATE_SCHEMA: str = "banything/gate@1"
+pub const ANALYZE_SCHEMA: str = "banything/analyze@1"
+pub const RECORD_SCHEMA: str = "banything/record@1"
+pub const CASES_SCHEMA: str = "banything/cases@1"
+
+pub const DEFAULT_HELD_OUT_REQUESTED: u64 = 50
+pub const DEFAULT_HELD_OUT_SEED: u64 = 1416466
+pub const MAX_HELD_OUT_REQUESTED: u64 = 1000
+pub const DEFAULT_TIMEOUT_MS: u64 = 60000
+
+/// A user-facing failure: bad usage, unreadable input or an unavailable service (exit 2).
+pub enum Fault { Msg { text: str } }
+
+pub fn msg(text: str) -> Fault { Fault.Msg { text: text.clone() } }
+
+/// Result of one CLI subcommand: the process exit code and the text to print on stdout.
+pub struct CmdOut {
+    pub code: u8,
+    pub text: str,
+}
+
+pub fn cmd_out(code: u8, text: str) -> CmdOut {
+    CmdOut { code: code, text: text.clone() }
+}
+
+/// Pretty-prints `v` as a JSON document ending in a newline.
+pub fn pretty_json(v: std.json.Value) -> str {
+    let out: str = std.json.encode_pretty(v)
+    out.push("\n")
+    out
+}
+
+pub fn parse_json(text: str) -> std.json.Value fails { Fault } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail Fault.Msg { text: "invalid JSON: ${clip(text.trim(), 40)}" },
+    }
+}
+
+// ---- Manifest ----
+
+pub struct HeldOut {
+    requested: u64,
+    seed: u64,
+}
+
+pub struct Manifest {
+    dir: str,
+    path: str,
+    unit: str,
+    language: str,
+    source_files: Vec<str>,
+    original: Vec<str>,
+    port: Vec<str>,
+    messages: bool,
+    held_out: HeldOut,
+}
+
+priv fn need_argv(v: std.json.Value, key: str, mpath: str) -> Vec<str> fails { Fault } {
+    match member_strs(v, key) {
+        .Some(xs) => {
+            if xs.len() == 0 || xs[0].len == 0 {
+                fail msg("$mpath: \"$key\" must be a non-empty array of strings")
+            }
+            xs
+        },
+        .None => fail msg("$mpath: \"$key\" must be an array of command-line strings"),
+    }
+}
+
+pub fn language_for_unit(unit: str) -> str {
+    let ext: str = extension(unit)
+    if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" {
+        "ts"
+    } else if ext.len == 0 {
+        "ts"
+    } else {
+        ext
+    }
+}
+
+priv fn build_manifest(v: std.json.Value, dir: str, mpath: str) -> Manifest fails { Fault } {
+    let schema: str = member_str(v, "schema") ?? ""
+    if schema != MANIFEST_SCHEMA {
+        fail msg("$mpath: unsupported manifest schema \"$schema\" (expected \"$MANIFEST_SCHEMA\")")
+    }
+    let unit: str = member_str(v, "unit") ?? ""
+    if unit.len == 0 { fail msg("$mpath: \"unit\" must be a non-empty string") }
+    let language: str = match member_str(v, "language") {
+        .Some(x) => if x.len > 0 { x } else { language_for_unit(unit) },
+        .None => language_for_unit(unit),
+    }
+    let source_files: Vec<str> = match member_strs(v, "source_files") {
+        .Some(xs) => {
+            let clean: Vec<str> = []
+            for x in xs {
+                if x.len > 0 { clean.push(x.clone()) }
+            }
+            if clean.len() == 0 { [unit.clone()] } else { clean }
+        },
+        .None => [unit.clone()],
+    }
+    let original: Vec<str> = need_argv(v, "original", mpath)?
+    let port: Vec<str> = need_argv(v, "port", mpath)?
+    let messages: bool = member_bool(v, "messages") ?? false
+    let held_out: HeldOut = match member(v, "held_out") {
+        .Some(h) => {
+            let requested: u64 = member_u64(h, "requested") ?? DEFAULT_HELD_OUT_REQUESTED
+            let seed: u64 = member_u64(h, "seed") ?? DEFAULT_HELD_OUT_SEED
+            HeldOut { requested: requested, seed: seed }
+        },
+        .None => HeldOut { requested: DEFAULT_HELD_OUT_REQUESTED, seed: DEFAULT_HELD_OUT_SEED },
+    }
+    if held_out.requested > MAX_HELD_OUT_REQUESTED {
+        fail msg("$mpath: held_out.requested is ${held_out.requested}; the limit is $MAX_HELD_OUT_REQUESTED")
+    }
+    Manifest {
+        dir: dir.clone(),
+        path: mpath.clone(),
+        unit: unit,
+        language: language,
+        source_files: source_files,
+        original: original,
+        port: port,
+        messages: messages,
+        held_out: held_out,
+    }
+}
+
+/// Loads `dir/banything.json` and validates it.
+pub fn load_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { Fault } {
+    let mpath: str = path_join(dir, MANIFEST_NAME)
+    if !file_exists(mpath) {
+        fail msg("no $MANIFEST_NAME in $dir; run banything from a project folder with a $MANIFEST_NAME manifest")
+    }
+    let text: str = read_text_file(mpath)?
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail msg("$mpath: invalid JSON"),
+    }
+    if !root.is_object() { fail msg("$mpath: manifest must be a JSON object") }
+    build_manifest(root, dir, mpath)?
+}
+
+pub fn manifest_json(m: Manifest) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("schema", j_str(MANIFEST_SCHEMA))
+    o.push("unit", j_str(m.unit))
+    o.push("language", j_str(m.language))
+    o.push("source_files", j_str_list(m.source_files))
+    o.push("original", j_str_list(m.original))
+    o.push("port", j_str_list(m.port))
+    o.push("messages", j_bool(m.messages))
+    let h: std.json.ObjectBuilder = std.json.object()
+    h.push("requested", j_u64(m.held_out.requested))
+    h.push("seed", j_u64(m.held_out.seed))
+    o.push("held_out", h.finish())
+    o.finish()
+}
+
+// ---- Calls, outcomes and cases ----
+
+/// One subject call: a function name and a JSON array of arguments.
+pub struct Call {
+    fn_name: str,
+    args: std.json.Value,
+    line: u64,
+}
+
+pub fn make_call(fn_name: str, move args: std.json.Value, line: u64) -> Call {
+    Call { fn_name: fn_name.clone(), args: args, line: line }
+}
+
+pub enum Outcome {
+    Ok { value: std.json.Value },
+    Err { message: str, class: str },
+}
+
+pub struct Case {
+    call: Call,
+    answer: Outcome,
+    source: str,
+    file: str,
+}
+
+pub fn parse_answer(v: std.json.Value) -> Outcome fails { Fault } {
+    match member(v, "ok") {
+        .Some(value) => Outcome.Ok { value: value },
+        .None => match member(v, "error") {
+            .Some(e) => {
+                let message: str = match e {
+                    std.json.Value.Str { value } => value,
+                    other => compact_json(other),
+                }
+                let class: str = member_str(v, "error_type") ?? ""
+                Outcome.Err { message: message, class: class }
+            },
+            .None => fail msg("case needs an \"ok\" or an \"error\" member"),
+        },
+    }
+}
+
+pub fn parse_input_line(line: str, lineno: u64, file: str) -> Call fails { Fault } {
+    let v: std.json.Value = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => fail msg("$file:$lineno: invalid JSON"),
+    }
+    if !v.is_object() { fail msg("$file:$lineno: input must be a JSON object with \"fn\" and \"args\"") }
+    let fn_name: str = member_str(v, "fn") ?? ""
+    if fn_name.len == 0 { fail msg("$file:$lineno: input needs a non-empty \"fn\" string") }
+    let args: std.json.Value = match member(v, "args") {
+        .Some(a) => a,
+        .None => empty_args(),
+    }
+    if !args.is_array() { fail msg("$file:$lineno: input \"args\" must be an array") }
+    Call { fn_name: fn_name, args: args, line: lineno }
+}
+
+pub fn empty_args() -> std.json.Value {
+    std.json.Value.List { items: std.buf.new<std.json.Value>() }
+}
+
+/// Parses JSONL inputs: one `{"fn": "...", "args": [...]}` object per non-blank line.
+pub fn parse_inputs(text: str, file: str) -> Vec<Call> fails { Fault } {
+    let lines: Vec<str> = split_lines(text)
+    let out: Vec<Call> = []
+    let n: u64 = lines.len()
+    for i in 0..n {
+        let line: str = lines[i]
+        if line.trim().len > 0 { out.push(parse_input_line(line, i + 1, file)?) }
+    }
+    out
+}
+
+pub fn parse_case_line(line: str, lineno: u64, file: str) -> Case fails { Fault } {
+    let v: std.json.Value = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => fail msg("$file:$lineno: invalid JSON"),
+    }
+    if !v.is_object() { fail msg("$file:$lineno: case must be a JSON object") }
+    let fn_name: str = member_str(v, "fn") ?? ""
+    if fn_name.len == 0 { fail msg("$file:$lineno: case needs a non-empty \"fn\" string") }
+    let args: std.json.Value = match member(v, "args") {
+        .Some(a) => a,
+        .None => empty_args(),
+    }
+    if !args.is_array() { fail msg("$file:$lineno: case \"args\" must be an array") }
+    let answer: Outcome = parse_answer(v)?
+    let source: str = match member(v, "from") {
+        .Some(f) => member_str(f, "source") ?? "",
+        .None => "",
+    }
+    let from_file: str = match member(v, "from") {
+        .Some(f) => member_str(f, "file") ?? file.clone(),
+        .None => file.clone(),
+    }
+    Case {
+        call: Call { fn_name: fn_name, args: args, line: lineno },
+        answer: answer,
+        source: source,
+        file: from_file,
+    }
+}
+
+/// Parses `cases.jsonl`: one recorded case per non-blank line.
+pub fn parse_cases(text: str) -> Vec<Case> fails { Fault } {
+    let lines: Vec<str> = split_lines(text)
+    let out: Vec<Case> = []
+    let n: u64 = lines.len()
+    for i in 0..n {
+        let line: str = lines[i]
+        if line.trim().len > 0 { out.push(parse_case_line(line, i + 1, CASES_NAME)?) }
+    }
+    out
+}
+
+pub fn parse_cases_named(text: str, file: str) -> Vec<Case> fails { Fault } {
+    let lines: Vec<str> = split_lines(text)
+    let out: Vec<Case> = []
+    let n: u64 = lines.len()
+    for i in 0..n {
+        let line: str = lines[i]
+        if line.trim().len > 0 { out.push(parse_case_line(line, i + 1, file)?) }
+    }
+    out
+}
+
+/// The JSON object shape recorded in `cases.jsonl`: `fn`, `args`, `ok` or
+/// `error` + `error_type`, `post`, `from`.
+pub fn case_line_json(c: Case) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("fn", j_str(c.call.fn_name))
+    o.push("args", c.call.args)
+    match c.answer {
+        Outcome.Ok { value } => o.push("ok", value),
+        Outcome.Err { message, class } => {
+            o.push("error", j_str(message))
+            o.push("error_type", j_str(class))
+        },
+    }
+    o.push("post", j_bool(true))
+    let from: std.json.ObjectBuilder = std.json.object()
+    from.push("source", j_str(c.source))
+    from.push("line", j_u64(c.call.line))
+    from.push("file", j_str(c.file))
+    o.push("from", from.finish())
+    o.finish()
+}
+
+/// A recorded case's expected answer as `{"ok": ...}` or `{"error": ..., "error_type": ...}`.
+pub fn answer_json(answer: Outcome) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    match answer {
+        Outcome.Ok { value } => o.push("ok", value),
+        Outcome.Err { message, class } => {
+            o.push("error", j_str(message))
+            o.push("error_type", j_str(class))
+        },
+    }
+    o.finish()
+}
+
+// ---- Recording metadata ----
+
+pub struct Recording {
+    unit: str,
+    inputs: str,
+    cases: u64,
+    cases_hash: str,
+    source_hashes: Vec<(str, str)>,
+    original: Vec<str>,
+    port: Vec<str>,
+    messages: bool,
+}
+
+pub fn load_recording(dir: str) -> Recording needs { std.sys.Fs } fails { Fault } {
+    let path: str = path_join(dir, RECORDED_FROM_NAME)
+    if !file_exists(path) { fail msg("$path is missing; run banything record first") }
+    let text: str = read_text_file(path)?
+    let v: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail msg("$path: invalid JSON"),
+    }
+    if !v.is_object() { fail msg("$path: must be a JSON object") }
+    let schema: str = member_str(v, "schema") ?? ""
+    if schema != RECORDING_SCHEMA {
+        fail msg("$path: unsupported schema \"$schema\" (expected \"$RECORDING_SCHEMA\")")
+    }
+    let cases: u64 = member_u64(v, "cases") ?? 0u64
+    let cases_hash: str = member_str(v, "cases_hash") ?? ""
+    if cases_hash.len == 0 { fail msg("$path: missing \"cases_hash\"") }
+    let source_hashes: Vec<(str, str)> = []
+    match member(v, "source_hashes") {
+        .Some(sh) => match sh {
+            std.json.Value.Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let k: str = keys.get(i).clone()
+                    let hv: str = match values.get(i) {
+                        std.json.Value.Str { value } => value.clone(),
+                        _ => "".clone(),
+                    }
+                    source_hashes.push((k, hv))
+                }
+            },
+            _ => fail msg("$path: \"source_hashes\" must be an object"),
+        },
+        .None => fail msg("$path: missing \"source_hashes\""),
+    }
+    Recording {
+        unit: member_str(v, "unit") ?? "",
+        inputs: member_str(v, "inputs") ?? "",
+        cases: cases,
+        cases_hash: cases_hash,
+        source_hashes: source_hashes,
+        original: member_strs(v, "original") ?? [],
+        port: member_strs(v, "port") ?? [],
+        messages: member_bool(v, "messages") ?? false,
+    }
+}
+
+pub fn same_strings(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ---- Comparison ----
+
+pub struct Mismatch {
+    fn_name: str,
+    line: u64,
+    channel: str,
+    path: str,
+    kind: str,
+    expected_type: str,
+    actual_type: str,
+    expected: std.json.Value,
+    actual: std.json.Value,
+}
+
+/// First differing JSON path between `expected` and `actual`, as rust-anything reports it:
+/// `kind` is `type`, `value`, `missing`, `extra`, `order` or `length`.
+pub fn first_diff(move expected: std.json.Value, move actual: std.json.Value, move path: str) -> Option<Mismatch> {
+    if json_eq(expected, actual) { return Option.None }
+    let et: str = value_type(expected)
+    let at: str = value_type(actual)
+    if et != at {
+        return Option.Some(Mismatch {
+            fn_name: "".clone(), line: 0u64, channel: "return".clone(), path: path, kind: "type".clone(),
+            expected_type: et, actual_type: at, expected: expected, actual: actual,
+        })
+    }
+    match expected.clone() {
+        std.json.Value.Object { keys: ek, values: ev } => {
+            let std.json.Value.Object { keys: ak, values: av } = actual.clone() else {
+                return Option.None
+            }
+            let en: u64 = std.num.min<u64>(ek.len(), ev.len())
+            let an: u64 = std.num.min<u64>(ak.len(), av.len())
+            for i in 0..en {
+                let k: str = ek.get(i)
+                match find_key(ak, k) {
+                    .None => {
+                        return Option.Some(Mismatch {
+                            fn_name: "".clone(), line: 0u64, channel: "return".clone(),
+                            path: "${path}.${k}", kind: "missing".clone(),
+                            expected_type: value_type(ev.get(i)), actual_type: "null".clone(),
+                            expected: ev.get(i).clone(), actual: std.json.Value.Null,
+                        })
+                    },
+                    .Some(_) => (),
+                }
+            }
+            for i in 0..an {
+                let k: str = ak.get(i)
+                match find_key(ek, k) {
+                    .None => {
+                        return Option.Some(Mismatch {
+                            fn_name: "".clone(), line: 0u64, channel: "return".clone(),
+                            path: "${path}.${k}", kind: "extra".clone(),
+                            expected_type: "null".clone(), actual_type: value_type(av.get(i)),
+                            expected: std.json.Value.Null, actual: av.get(i).clone(),
+                        })
+                    },
+                    .Some(_) => (),
+                }
+            }
+            let common: u64 = std.num.min<u64>(en, an)
+            for i in 0..common {
+                if ek.get(i) != ak.get(i) {
+                    return Option.Some(Mismatch {
+                        fn_name: "".clone(), line: 0u64, channel: "return".clone(),
+                        path: path.clone(), kind: "order".clone(),
+                        expected_type: et, actual_type: at,
+                        expected: expected.clone(), actual: actual.clone(),
+                    })
+                }
+                let child_path: str = "${path}.${ek.get(i)}"
+                match first_diff(ev.get(i).clone(), av.get(i).clone(), child_path.clone()) {
+                    .Some(m) => return Option.Some(m),
+                    .None => (),
+                }
+            }
+            Option.None
+        },
+        std.json.Value.List { items: ei } => {
+            let std.json.Value.List { items: ai } = actual.clone() else {
+                return Option.None
+            }
+            let common: u64 = std.num.min<u64>(ei.len(), ai.len())
+            for i in 0..common {
+                let child_path: str = "${path}[$i]"
+                match first_diff(ei.get(i).clone(), ai.get(i).clone(), child_path.clone()) {
+                    .Some(m) => return Option.Some(m),
+                    .None => (),
+                }
+            }
+            if ei.len() != ai.len() {
+                return Option.Some(Mismatch {
+                    fn_name: "".clone(), line: 0u64, channel: "return".clone(),
+                    path: path, kind: "length".clone(),
+                    expected_type: "number".clone(), actual_type: "number".clone(),
+                    expected: std.json.Value.from_u64(ei.len()), actual: std.json.Value.from_u64(ai.len()),
+                })
+            }
+            Option.None
+        },
+        _ => Option.Some(Mismatch {
+            fn_name: "".clone(), line: 0u64, channel: "return".clone(), path: path, kind: "value".clone(),
+            expected_type: et, actual_type: at, expected: expected, actual: actual,
+        }),
+    }
+}
+
+priv fn find_key(keys: buf<str>, key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys.get(i) == key { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// Compares a recorded answer with a replay answer. `.None` means they agree under the
+/// recording's comparison settings; `.Some(m)` is the first difference.
+pub fn compare_answers(fn_name: str, line: u64, expected: Outcome, actual: Outcome, messages: bool) -> Option<Mismatch> {
+    match expected {
+        Outcome.Ok { value: ev } => match actual {
+            Outcome.Ok { value: av } => match first_diff(ev.clone(), av.clone(), "$".clone()) {
+                .Some(m) => Option.Some(Mismatch {
+                    fn_name: fn_name.clone(), line: line, channel: m.channel.clone(), path: m.path.clone(), kind: m.kind.clone(),
+                    expected_type: m.expected_type.clone(), actual_type: m.actual_type.clone(), expected: m.expected.clone(), actual: m.actual.clone(),
+                }),
+                .None => Option.None,
+            },
+            Outcome.Err { message, class } => Option.Some(Mismatch {
+                fn_name: fn_name.clone(), line: line, channel: "return".clone(), path: "$".clone(),
+                kind: "unexpected-error".clone(),
+                expected_type: value_type(ev.clone()), actual_type: "error".clone(),
+                expected: ev.clone(),
+                actual: error_context(message.clone(), class.clone()),
+            }),
+        },
+        Outcome.Err { message: em, class: ec } => match actual {
+            Outcome.Ok { value } => Option.Some(Mismatch {
+                fn_name: fn_name.clone(), line: line, channel: "throw".clone(), path: "$".clone(),
+                kind: "missing-error".clone(),
+                expected_type: "error".clone(), actual_type: value_type(value.clone()),
+                expected: error_context(em.clone(), ec.clone()),
+                actual: value.clone(),
+            }),
+            Outcome.Err { message: am, class: ac } => {
+                if ec != ac {
+                    Option.Some(Mismatch {
+                        fn_name: fn_name.clone(), line: line, channel: "throw".clone(), path: "$".clone(),
+                        kind: "class".clone(), expected_type: "string".clone(), actual_type: "string".clone(),
+                        expected: j_str(ec.clone()), actual: j_str(ac.clone()),
+                    })
+                } else if messages && em != am {
+                    Option.Some(Mismatch {
+                        fn_name: fn_name.clone(), line: line, channel: "throw".clone(), path: "$".clone(),
+                        kind: "message".clone(), expected_type: "string".clone(), actual_type: "string".clone(),
+                        expected: j_str(em.clone()), actual: j_str(am.clone()),
+                    })
+                } else {
+                    Option.None
+                }
+            },
+        },
+    }
+}
+
+priv fn error_context(message: str, class: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("error", j_str(message))
+    o.push("error_type", j_str(class))
+    o.finish()
+}
+
+/// The stable group id of a mismatch: first 8 hex digits of SHA-256 over
+/// `fn|channel|path|kind`.
+pub fn mismatch_group(m: Mismatch) -> str {
+    short_hash("${m.fn_name}|${m.channel}|${m.path}|${m.kind}")
+}
+
+pub fn mismatch_json(m: Mismatch) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("fn", j_str(m.fn_name))
+    o.push("line", j_u64(m.line))
+    o.push("group", j_str(mismatch_group(m)))
+    let at: std.json.ObjectBuilder = std.json.object()
+    at.push("channel", j_str(m.channel))
+    at.push("path", j_str(m.path))
+    at.push("kind", j_str(m.kind))
+    at.push("expected_type", j_str(m.expected_type))
+    at.push("actual_type", j_str(m.actual_type))
+    let ctx: std.json.ObjectBuilder = std.json.object()
+    ctx.push("expected", m.expected)
+    ctx.push("actual", m.actual)
+    at.push("context", ctx.finish())
+    o.push("at", at.finish())
+    o.finish()
+}
+
+// ---- Canary ----
+
+/// A value guaranteed to differ from `v` under exact JSON equality, used by the gate's
+/// canary check to prove a changed expected answer is reported as different.
+pub fn canary_flip_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        std.json.Value.Null => std.json.Value.Bool { value: true },
+        std.json.Value.Bool { value } => std.json.Value.Bool { value: !value },
+        std.json.Value.Number { value } => std.json.Value.Number { value: std.json.Number { text: "${value.text}0" } },
+        std.json.Value.Str { value } => std.json.Value.Str { value: "${value}!" },
+        std.json.Value.List { items } => {
+            let next_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { next_items.push(items.get(i).clone()) }
+            next_items.push(std.json.Value.Null)
+            std.json.Value.List { items: next_items }
+        },
+        std.json.Value.Object { keys, values } => {
+            let next_keys: buf<str> = std.buf.new<str>()
+            let next_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() { next_keys.push(keys.get(i).clone()) }
+            for i in 0..values.len() { next_values.push(values.get(i).clone()) }
+            next_keys.push("_canary".clone())
+            next_values.push(std.json.Value.Null)
+            std.json.Value.Object { keys: next_keys, values: next_values }
+        },
+    }
+}
+
+pub fn canary_flip_answer(answer: Outcome) -> Outcome {
+    match answer {
+        Outcome.Ok { value } => Outcome.Ok { value: canary_flip_value(value.clone()) },
+        Outcome.Err { message, class } => Outcome.Err { message: message.clone(), class: "${class}_canary" },
+    }
+}
+
+pub fn answer_summary(answer: Outcome) -> str {
+    match answer {
+        Outcome.Ok { value } => compact_json(answer_json(Outcome.Ok { value: value.clone() })),
+        Outcome.Err { message, class } => compact_json(answer_json(Outcome.Err { message: message.clone(), class: class.clone() })),
+    }
+}
+
+pub fn answer_value_summary(answer: Outcome) -> str {
+    match answer {
+        Outcome.Ok { value } => compact_json(value.clone()),
+        Outcome.Err { message, class } => "error $class: $message",
+    }
+}
